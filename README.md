@@ -38,7 +38,21 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 **Sort** by clicking a column header (★, *Recorded clip*, *Hotkey*); click again to flip ▲/▼.
 **Favorites:** click a clip's ☆ to make it ★. Favorites can't be deleted until you unfavorite them.
 
-**Edit / trim a clip:** right-click it → **✂ Edit clip…**. Drag the red handles to trim, click or drag the waveform to scrub, Space to play/stop. *Save trim* overwrites the clip (its hotkey keeps working; the original is backed up and **↺ Restore original** puts it back). *Save as new clip* keeps the original and adds the trimmed part as a new clip with its own hotkey. Editor playback goes to your speakers only, not your mic.
+**Edit a clip:** right-click it → **✂ Edit clip…**
+- Drag the red handles to trim, click or drag the waveform to scrub, Space to play/stop.
+- **Volume** slider, **Normalize** (makes it as loud as it can go without distorting), **Fade in / Fade out**. You hear changes live; orange in the waveform means it would distort.
+- *Save changes* overwrites the clip (its hotkey keeps working; the original is backed up and **↺ Restore original** puts it back). *Save as new clip* keeps the original.
+- Editor playback goes to your speakers only, not your mic.
+
+**Rename:** right-click → *Rename…* (or **F2**). Renames the file too and updates Soundpad.
+**Search:** type in the box above the list (**Ctrl+F**, Esc clears).
+**Import sound files:** drag mp3 / wav / m4a / flac / wma files (or a folder) onto the window, or click **Import audio…**. They get a hotkey like any clip. (.ogg needs Microsoft's free *Web Media Extensions*.)
+
+**What to record** (Settings): *Everything you hear* (default), *Only this app* (e.g. just a game or `chrome.exe`), or *Everything except this app* (e.g. leave `Discord.exe` voices out of your clips). Needs Windows 10 (2004) or newer.
+
+**Tray:** closing the window keeps the app running in the tray (by the clock) so hotkeys keep working. Click the icon to open it; right-click → *Quit* to close it fully. Opening the app again also brings the window back. Can be turned off in Settings.
+
+**Auto-level new clips** (Settings, off by default) makes every new recording/import about the same loudness.
 
 ## Desktop shortcut
 

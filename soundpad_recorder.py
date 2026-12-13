@@ -29,7 +29,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.7.2"        # bump this before running make_update.py
+VERSION = "1.8"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -59,6 +59,10 @@ DEFAULTS = {
     "seen_help": False,
     "auto_update_check": True,       # look for a newer GitHub release at startup
     "trim_silence": True,
+    "auto_normalize": False,         # level every new clip to about -1 dB peak
+    "rec_source": "all",             # "all" | "only" (one app) | "except" (all but one app)
+    "rec_app": "",                   # e.g. "Discord.exe"
+    "close_to_tray": True,           # X hides to the tray; hotkeys keep working
     "play_on_mic": True,             # send to Soundpad's mic output (others hear it)
     "play_on_speakers": True,        # also hear it yourself
     "hotkey_pool": [f"ctrl+alt+{k}" for k in "1234567890qwertyuiopasdfghjklzxcvbnm"],
@@ -183,8 +187,13 @@ class ReplayBuffer:
     silent gaps are skipped - "last 10 s" means the last 10 s that had sound.
     """
 
-    def __init__(self, keep_seconds):
+    def __init__(self, keep_seconds, source_fn=lambda: ("all", "")):
         self.keep = keep_seconds
+        self.source_fn = source_fn          # -> (mode, app exe): mode "all" | "only" | "except"
+        self.active = None                  # source the running capture was started with
+        self.proc = None                    # ProcessCapture when recording one app / all but one
+        self.target_pid = None
+        self.waiting = False                # "only" mode, app not running yet
         self.pa = None
         self.stream = None
         self.dev_name = None
@@ -209,7 +218,7 @@ class ReplayBuffer:
     def manual_recording(self):
         return self.manual is not None
 
-    def _cb(self, data, frames, t, status):
+    def _push(self, data):
         now = time.monotonic()
         with self.lock:
             if self.manual is not None:
@@ -218,24 +227,64 @@ class ReplayBuffer:
             cutoff = now - self.keep
             while self.chunks and self.chunks[0][0] < cutoff:
                 self.chunks.popleft()
+
+    def _cb(self, data, frames, t, status):
+        self._push(data)
         return (None, pyaudio.paContinue)
 
     def start(self):
+        """Start capturing. Returns (label, colour) for the status line.
+        Raises AppNotRunning when set to record only an app that isn't open."""
         self.close()
         self.pa = pyaudio.PyAudio()
         dev = self.pa.get_default_wasapi_loopback()
-        self.rate = int(dev["defaultSampleRate"])
-        self.channels = int(dev["maxInputChannels"])
+        self.dev_name = dev["name"].replace(" [Loopback]", "")
+        mode, app = self.active = tuple(self.source_fn())
+        self.waiting = False
         with self.lock:
             self.chunks.clear()
+        note = ""
+        if mode in ("only", "except") and app:
+            pid = find_app_root_pid(app)
+            if pid:
+                try:
+                    self.rate, self.channels = int(dev["defaultSampleRate"]), 2
+                    self.proc = ProcessCapture(pid, mode == "only", self.rate, self.channels, self._push)
+                    self.target_pid = pid
+                    return (f"only {app}" if mode == "only" else f"everything except {app}"), "green"
+                except Exception as e:
+                    self.proc = None
+                    note = f"  (couldn't filter {app}: {e} - recording everything)"
+            elif mode == "only":
+                self.waiting = True
+                raise AppNotRunning(f"Waiting for {app} to open (set to record only that app)")
+            else:
+                note = f"  ({app} isn't running)"
+        self.rate = int(dev["defaultSampleRate"])
+        self.channels = int(dev["maxInputChannels"])
         self.stream = self.pa.open(format=pyaudio.paInt16, channels=self.channels,
                                    rate=self.rate, input=True,
                                    input_device_index=dev["index"],
                                    frames_per_buffer=1024, stream_callback=self._cb)
-        self.dev_name = dev["name"].replace(" [Loopback]", "")
-        return self.dev_name
+        return self.dev_name + note, ("orange" if "couldn't" in note else "green")
+
+    def should_restart(self):
+        """Polled every few seconds by the audio thread."""
+        if tuple(self.source_fn()) != self.active:
+            return True                                    # settings changed
+        mode, app = self.active
+        if self.proc:
+            return not self.proc.alive or not pid_alive(self.target_pid)
+        if self.waiting:
+            return find_app_root_pid(app) is not None      # the app has opened
+        if mode == "except" and app and find_app_root_pid(app):
+            return True                                    # app opened - start excluding it
+        return not (self.stream and self.stream.is_active()) or self.default_device_changed()
 
     def close(self):
+        if self.proc:
+            self.proc.close()
+            self.proc = None
         if self.stream:
             try:
                 self.stream.stop_stream()
@@ -261,6 +310,8 @@ class ReplayBuffer:
 
     @property
     def healthy(self):
+        if self.proc:
+            return self.proc.alive
         return self.stream is not None and self.stream.is_active()
 
     def grab(self, seconds):
@@ -309,7 +360,7 @@ class App:
             self.root.iconphoto(True, *self._icons)
         except Exception:
             pass
-        self.root.geometry("800x460")
+        self.root.geometry("860x500")
         self.root.minsize(580, 300)
         self.build_ui()
         dark_titlebar(self.root)
@@ -323,7 +374,18 @@ class App:
         self.refresh_list()
         self.root.after(100, self.pump)
         self.root.after(500, self.check_soundpad)
-        self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.tray = None
+        try:
+            self.tray = TrayIcon(f"{APP_NAME} v{VERSION} - hotkeys active",
+                                 on_open=lambda: self.ui_q.put(("show",)),
+                                 on_quit=lambda: self.ui_q.put(("quit",)))
+        except Exception as e:
+            print("No tray icon:", e)
+        try:
+            enable_file_drop(self.root, lambda paths: self.ui_q.put(("import", paths)))
+        except Exception as e:
+            print("No drag & drop:", e)
         threading.Thread(target=self.ensure_soundpad, daemon=True).start()
         if not self.st.get("seen_help"):
             self.root.after(400, self.show_help)
@@ -458,6 +520,8 @@ class App:
 
     def more_menu(self, button):
         m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label="Import audio files...", command=self.import_dialog)
+        m.add_separator()
         m.add_command(label="Check for updates online", command=lambda: self.check_online(silent=False))
         m.add_command(label="Install update from file...", command=self.install_update_dialog)
         m.add_separator()
@@ -534,8 +598,10 @@ class App:
             f"  {keyname(s['clip_b_key'])}  =  save the last {s['clip_b_seconds']} seconds\n"
             f"  {keyname(s['rec_start_key'])} / {keyname(s['rec_stop_key'])}  =  manual record start / stop\n"
             f"  {keyname(s['stop_all_key'])}  =  stop whatever Soundpad is playing\n\n"
-            "Right-click a clip to play it, change its hotkey or delete it. "
+            "Right-click a clip to play, edit (trim / volume / fades), rename, change its hotkey or delete it. "
             "Shift/Ctrl+click (or Ctrl+A) to select several and delete them at once.\n\n"
+            "Got sound files already? Drag them onto the window (or Import audio...).\n"
+            "Closing the window keeps the app in the tray so hotkeys still work.\n\n"
             "Want a desktop shortcut? More ▾ → Create desktop shortcut.\n\n"
             "Each saved clip is added to Soundpad automatically and gets its own "
             "hotkey (Ctrl+Alt+1, Ctrl+Alt+2, ...). Press it to play the clip through "
@@ -553,7 +619,8 @@ class App:
 
     def audio_worker(self):
         ctypes.windll.ole32.CoInitializeEx(None, 0)
-        self.buffer = ReplayBuffer(self.keep_seconds())
+        self.buffer = ReplayBuffer(self.keep_seconds(),
+                                   lambda: (self.st.get("rec_source", "all"), self.st.get("rec_app", "")))
         self._start_buffer()
         last_check = time.monotonic()
         while True:
@@ -576,15 +643,17 @@ class App:
             if time.monotonic() - last_check > 3 and not self.buffer.manual_recording:
                 last_check = time.monotonic()
                 try:
-                    if not self.buffer.healthy or self.buffer.default_device_changed():
+                    if self.buffer.should_restart():
                         self._start_buffer()
                 except Exception:
                     pass
 
     def _start_buffer(self):
         try:
-            name = self.buffer.start()
-            self.ui_q.put(("listen", f"● Listening: {name}", "green"))
+            label, color = self.buffer.start()
+            self.ui_q.put(("listen", f"● Listening: {label}", color))
+        except AppNotRunning as e:
+            self.ui_q.put(("listen", f"◌ {e}", "orange"))
         except Exception as e:
             self.ui_q.put(("listen", f"Not listening: {e}", "red"))
 
@@ -618,6 +687,19 @@ class App:
         ttk.Button(keys, text="Settings", command=self.change_keys).pack(side="right", padx=4)
         self.update_keys_label()
 
+        find = ttk.Frame(self.root, padding=(8, 8, 8, 0))
+        find.pack(fill="x")
+        ttk.Label(find, text="🔍").pack(side="left")
+        self.search = tk.StringVar()
+        self.search_entry = ttk.Entry(find, textvariable=self.search, width=34)
+        self.search_entry.pack(side="left", padx=(4, 6))
+        self.search.trace_add("write", lambda *a: self.refresh_list(keep_selection=True))
+        self.search_entry.bind("<Escape>", lambda e: self.search.set(""))
+        self.count_lbl = ttk.Label(find, foreground=C["muted"])
+        self.count_lbl.pack(side="left")
+        ttk.Button(find, text="Import audio...", command=self.import_dialog).pack(side="right")
+        self.root.bind("<Control-f>", lambda e: (self.search_entry.focus_set(), "break")[1])
+
         cols = ("fav", "title", "hotkey")
         list_fr = ttk.Frame(self.root)
         list_fr.pack(fill="both", expand=True, padx=8, pady=8)
@@ -643,12 +725,14 @@ class App:
         sb.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", self.on_double_click)
         self.tree.bind("<Delete>", lambda e: self.delete_selected())
+        self.tree.bind("<F2>", lambda e: self.rename_selected())
         self.tree.bind("<Control-a>", lambda e: (self.tree.selection_set(self.tree.get_children()), "break")[1])
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_selection_ui())
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="Play", command=self.play_selected)
         self.menu.add_command(label="✂ Edit clip...", command=self.edit_selected)
+        self.menu.add_command(label="Rename...   F2", command=self.rename_selected)
         self.menu.add_command(label="Set hotkey...", command=self.rebind_selected)
         self.menu.add_command(label="Clear hotkey", command=self.clear_selected)
         self.menu.add_command(label="Show in folder", command=self.reveal_selected)
@@ -700,26 +784,25 @@ class App:
         deletable = n - favs
         self.del_btn.config(text=f"Delete {deletable}" if n > 1 else "Delete",
                             state="normal" if deletable or not n else "disabled")
-        # menu positions: 0 Play, 1 Edit, 2 Set hotkey, 3 Clear hotkey, 4 Show in folder, 5 Favorite,
-        #                 6 ---, 7 Delete
-        self.menu.entryconfig(0, state=single)
-        self.menu.entryconfig(1, state=single)
-        self.menu.entryconfig(2, state=single)
-        self.menu.entryconfig(3, label=f"Clear {n} hotkeys" if n > 1 else "Clear hotkey")
+        # menu positions: 0 Play, 1 Edit, 2 Rename, 3 Set hotkey, 4 Clear hotkey, 5 Show in folder,
+        #                 6 Favorite, 7 ---, 8 Delete
+        for i in (0, 1, 2, 3):
+            self.menu.entryconfig(i, state=single)
+        self.menu.entryconfig(4, label=f"Clear {n} hotkeys" if n > 1 else "Clear hotkey")
         all_fav = n and favs == n
-        self.menu.entryconfig(5, label=("☆ Unfavorite" if all_fav else "★ Favorite")
+        self.menu.entryconfig(6, label=("☆ Unfavorite" if all_fav else "★ Favorite")
                               + (f" {n} clips" if n > 1 else ""))
         if deletable:
-            self.menu.entryconfig(7, state="normal",
+            self.menu.entryconfig(8, state="normal",
                                   label=f"Delete {deletable} clips" if deletable > 1 else "Delete")
         else:
-            self.menu.entryconfig(7, state="disabled", label="Delete (favorites are protected)")
+            self.menu.entryconfig(8, state="disabled", label="Delete (favorites are protected)")
         if n > 1:
             txt = f"{n} selected" + (f" - {favs} favorite{'s' if favs > 1 else ''} won't be deleted" if favs else "")
         elif favs:
             txt = "★ Favorite - unfavorite it to delete"
         else:
-            txt = "Tip: Shift/Ctrl+click to select several · click ☆ to favorite · click headers to sort"
+            txt = "Tip: right-click a clip to edit / rename · drag sound files onto the window to import"
         self.sel_lbl.config(text=txt)
 
     # --------------------------------------------------------- favorites
@@ -779,6 +862,15 @@ class App:
         top = self.tree.yview()[0] if keep_selection else None
         self.tree.delete(*self.tree.get_children())
         order = list(range(len(self.st["clips"])))
+        words = self.search.get().lower().split() if hasattr(self, "search") else []
+        if words:            # every typed word must appear in the name or hotkey
+            order = [i for i in order
+                     if all(w in f"{self.st['clips'][i]['title']} {self.st['clips'][i].get('hotkey') or ''}".lower()
+                            for w in words)]
+            self.count_lbl.config(text=f"{len(order)} of {len(self.st['clips'])} clips"
+                                  + ("  - Esc clears" if order else "  - no match"))
+        elif hasattr(self, "count_lbl"):
+            self.count_lbl.config(text=f"{len(order)} clip{'s' if len(order) != 1 else ''}")
         key = self.sort_key(self.st.get("sort_col"))
         if key:
             no_hotkey_last = self.st.get("sort_col") == "hotkey"
@@ -796,7 +888,7 @@ class App:
             if still:
                 self.tree.selection_set(still)
             self.tree.yview_moveto(top)
-        elif self.st["clips"]:
+        elif self.st["clips"] and self.tree.exists(str(len(self.st["clips"]) - 1)):
             self.tree.see(str(len(self.st["clips"]) - 1))   # newest clip
 
     def selected(self):
@@ -836,6 +928,13 @@ class App:
                     self.banner.pack_forget()
                     if self.restart_into_update(msg[1]):
                         return                  # app is closing
+                elif kind == "import":
+                    self.import_files(msg[1])
+                elif kind == "show":
+                    self.show_window()
+                elif kind == "quit":
+                    self.quit()
+                    return                      # app is closing
                 elif kind == "update_failed":
                     self.install_btn.config(state="normal", text="Install now")
                     messagebox.showerror(APP_NAME, f"The update couldn't be installed:\n{msg[1]}")
@@ -940,6 +1039,8 @@ class App:
         if len(audio) < buf.rate * 0.2:
             self.set_status(empty_msg, "orange")
             return
+        if self.st.get("auto_normalize"):
+            audio = normalize_peak(audio)
 
         stamp = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
         title = f"{prefix} {stamp}"
@@ -1217,9 +1318,38 @@ class App:
             ttk.Spinbox(len_box, from_=1, to=120, width=5, textvariable=v).grid(row=0, column=c * 2 + 1)
             secs[k] = v
 
+        src_box = ttk.LabelFrame(win, text="What to record", padding=8)
+        src_box.grid(row=2, column=0, padx=10, pady=4, sticky="we")
+        src = tk.StringVar(value=self.st.get("rec_source", "all"))
+        app_var = tk.StringVar(value=self.st.get("rec_app", ""))
+        ttk.Radiobutton(src_box, text="Everything you hear (default)", value="all",
+                        variable=src).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Radiobutton(src_box, text="Only this app:", value="only",
+                        variable=src).grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Radiobutton(src_box, text="Everything except this app:", value="except",
+                        variable=src).grid(row=2, column=0, sticky="w", pady=2)
+        apps = ttk.Combobox(src_box, textvariable=app_var, width=26)
+        apps.grid(row=1, column=1, rowspan=2, padx=8)
+
+        def refresh_apps():
+            try:
+                names = list_window_apps()
+            except Exception:
+                names = []
+            cur = app_var.get()
+            if cur and cur not in names:
+                names.insert(0, cur)
+            apps.config(values=names)
+        refresh_apps()
+        ttk.Button(src_box, text="↻", width=3, command=refresh_apps).grid(row=1, column=2, rowspan=2)
+        ttk.Label(src_box, foreground=C["muted"], justify="left",
+                  text="Pick the app's .exe - it has to be open to show up (Discord.exe, a game, chrome.exe...).\n"
+                       "\"Except\" is handy for recording a game without your friends' voices in Discord."
+                  ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
         folder = tk.StringVar(value=self.st["save_dir"])
         fr = ttk.LabelFrame(win, text="Save folder", padding=8)
-        fr.grid(row=2, column=0, padx=10, pady=4, sticky="we")
+        fr.grid(row=3, column=0, padx=10, pady=4, sticky="we")
         ttk.Label(fr, textvariable=folder, width=48).pack(side="left")
 
         def browse():
@@ -1258,6 +1388,13 @@ class App:
             self.st["save_dir"] = folder.get()
             os.makedirs(self.st["save_dir"], exist_ok=True)
             self.st["auto_update_check"] = auto_upd.get()
+            self.st["close_to_tray"] = to_tray.get()
+            self.st["auto_normalize"] = auto_norm.get()
+            app_name = app_var.get().strip()
+            if app_name and not app_name.lower().endswith(".exe"):
+                app_name += ".exe"
+            mode = src.get() if app_name else "all"
+            self.st["rec_source"], self.st["rec_app"] = mode, app_name   # audio thread restarts within ~3 s
             save_state(self.st)
             if self.buffer:
                 self.buffer.keep = self.keep_seconds()
@@ -1265,12 +1402,18 @@ class App:
             self.refresh_list()
             close()
 
+        opts = ttk.Frame(win)
+        opts.grid(row=4, column=0, padx=12, pady=(4, 0), sticky="w")
         auto_upd = tk.BooleanVar(value=self.st.get("auto_update_check", True))
-        ttk.Checkbutton(win, text="Check GitHub for updates when the app starts",
-                        variable=auto_upd).grid(row=3, column=0, padx=12, pady=(4, 0), sticky="w")
+        to_tray = tk.BooleanVar(value=self.st.get("close_to_tray", True))
+        auto_norm = tk.BooleanVar(value=self.st.get("auto_normalize", False))
+        for text, var in (("Closing the window keeps the app running in the tray (hotkeys keep working)", to_tray),
+                          ("Auto-level new clips (makes quiet and loud recordings about the same volume)", auto_norm),
+                          ("Check GitHub for updates when the app starts", auto_upd)):
+            ttk.Checkbutton(opts, text=text, variable=var).pack(anchor="w", pady=1)
 
         bottom = ttk.Frame(win, padding=(10, 6, 10, 10))
-        bottom.grid(row=4, column=0, sticky="we")
+        bottom.grid(row=5, column=0, sticky="we")
         ttk.Button(bottom, text="Reset to defaults", command=reset).pack(side="left")
         ttk.Button(bottom, text="Cancel", command=close).pack(side="right")
         ttk.Button(bottom, text="Save", command=save).pack(side="right", padx=6)
@@ -1279,7 +1422,155 @@ class App:
         dark_titlebar(win)
         win.deiconify()
 
+    # ------------------------------------------------------------- tray
+    def on_close(self):
+        if self.st.get("close_to_tray", True) and self.tray and self.tray.working:
+            self.root.withdraw()
+            if not self.st.get("seen_tray_tip"):
+                self.st["seen_tray_tip"] = True
+                save_state(self.st)
+                messagebox.showinfo(APP_NAME, "Soundpad Recorder is still running in the tray "
+                                    "(the icons by the clock - click ^ if you don't see it), "
+                                    "so your hotkeys keep working.\n\n"
+                                    "Click the icon to open it again. Right-click it → Quit to close it fully.\n\n"
+                                    "(You can turn this off in Settings.)")
+        else:
+            self.quit()
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(200, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
+
+    # ----------------------------------------------------------- rename
+    def rename_selected(self):
+        i = self.selected()
+        if i is None or len(self.tree.selection()) != 1:
+            return
+        clip = self.st["clips"][i]
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title("Rename clip")
+        win.resizable(False, False)
+        win.transient(self.root)
+        ttk.Label(win, text="New name:").pack(anchor="w", padx=12, pady=(12, 4))
+        name = tk.StringVar(value=clip["title"])
+        ent = ttk.Entry(win, textvariable=name, width=50)
+        ent.pack(padx=12)
+        row = ttk.Frame(win)
+        row.pack(fill="x", padx=12, pady=12)
+
+        def ok(e=None):
+            new = clean_title(name.get())
+            win.destroy()
+            if new and new != clip["title"]:
+                self.do_rename(clip, new)
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(row, text="Rename", style="Accent.TButton", command=ok).pack(side="right", padx=6)
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", lambda e: win.destroy())
+        dark_titlebar(win)
+        win.deiconify()
+        ent.focus_set()
+        ent.select_range(0, "end")
+
+    def do_rename(self, clip, new):
+        old = clip["path"]
+        folder, ext = os.path.dirname(old), os.path.splitext(old)[1] or ".wav"
+        new_path = os.path.join(folder, new + ext)
+        same_file = os.path.normcase(new_path) == os.path.normcase(old)
+        if not same_file and os.path.exists(new_path):
+            messagebox.showerror("Rename", f"There's already a file called \"{new}{ext}\" in that folder.")
+            return
+        try:
+            if os.path.exists(old):
+                os.replace(old, new_path)
+        except PermissionError:
+            messagebox.showerror("Rename", "The file is in use (is Soundpad playing it?). "
+                                 "Stop playback with your stop key and try again.")
+            return
+        except Exception as e:
+            messagebox.showerror("Rename", f"Couldn't rename:\n{e}")
+            return
+        try:                                         # keep the editor's original backup with it
+            if os.path.exists(original_backup_path(old)):
+                os.replace(original_backup_path(old), original_backup_path(new_path))
+        except Exception:
+            pass
+        clip["path"], clip["title"] = new_path, new
+        save_state(self.st)
+        self.register_hotkeys()
+        self.refresh_list(keep_selection=True)
+
+        def work():                                  # swap the Soundpad entry over to the new file
+            try:
+                self.sp.remove(old)
+                self.sp.add(new_path)
+                self.set_status(f"Renamed to {new}", "green")
+            except Exception:
+                self.set_status(f"Renamed to {new} (Soundpad will pick it up on next play)", "green")
+        threading.Thread(target=work, daemon=True).start()
+
+    # ----------------------------------------------------------- import
+    def import_dialog(self):
+        from tkinter import filedialog
+        pats = " ".join("*" + e for e in AUDIO_EXTS)
+        paths = filedialog.askopenfilenames(parent=self.root, title="Import audio files",
+                                            filetypes=[("Audio files", pats), ("All files", "*.*")])
+        if paths:
+            self.import_files(list(paths))
+
+    def import_files(self, paths):
+        files, skipped = [], []
+        for p in paths:
+            if os.path.isdir(p):           # a dropped folder: take the audio files inside it
+                files += [os.path.join(p, f) for f in sorted(os.listdir(p)) if f.lower().endswith(AUDIO_EXTS)]
+            elif p.lower().endswith(AUDIO_EXTS):
+                files.append(p)
+            else:
+                skipped.append(os.path.basename(p))
+        known = {os.path.normcase(os.path.abspath(c["path"])) for c in self.st["clips"]}
+        dupes = [f for f in files if os.path.normcase(os.path.abspath(f)) in known]
+        files = [f for f in files if f not in dupes]
+        if not files:
+            messagebox.showinfo("Import", "Nothing to import." +
+                                (f"\n\nAlready in your list: {', '.join(os.path.basename(d) for d in dupes[:5])}"
+                                 if dupes else "") +
+                                (f"\n\nNot audio files: {', '.join(skipped[:5])}" if skipped else "") +
+                                f"\n\nSupported: {', '.join(e.lstrip('.') for e in AUDIO_EXTS)}")
+            return
+        self.set_status(f"Importing {len(files)} file{'s' if len(files) > 1 else ''}...", "black")
+
+        def work():
+            done, failed = 0, []
+            for f in files:
+                try:
+                    audio, rate = decode_audio_file(f)
+                    if len(audio) < rate * 0.05:
+                        raise ValueError("no audio in it")
+                    if self.st.get("auto_normalize"):
+                        audio = normalize_peak(audio)
+                    title = clean_title(os.path.splitext(os.path.basename(f))[0]) or "Imported clip"
+                    path = unique_clip_path(self.st["save_dir"], title)
+                    write_wav16(path, audio, rate)
+                    self.register_new_clip(path, os.path.splitext(os.path.basename(path))[0], len(audio) / rate)
+                    done += 1
+                except Exception as e:
+                    failed.append(f"{os.path.basename(f)}: {e}")
+            extra = len(dupes) + len(skipped)
+            self.set_status(f"Imported {done} file{'s' if done != 1 else ''}"
+                            + (f", {len(failed)} failed" if failed else "")
+                            + (f", {extra} skipped" if extra else ""), "orange" if failed else "green")
+            if failed:
+                self.ui_q.put(("error", "Some files couldn't be imported:\n\n" + "\n".join(failed[:10])))
+        threading.Thread(target=work, daemon=True).start()
+
     def quit(self):
+        if self.tray:
+            self.tray.close()
         try:
             keyboard.unhook_all()
             self.audio_q.put(None)
@@ -1319,6 +1610,15 @@ CHANGELOG = {
              "• The app now cleans up its own leftover temp files",
     "1.7.2": "• After an update, the app shows what's new (these popups!)\n"
              "   - one per version if you skipped a few",
+    "1.8": "• Rename clips: right-click → Rename (or F2)\n"
+           "• Search box above the list (Ctrl+F)\n"
+           "• Import sound files: drag mp3 / wav / m4a / flac... onto the window, or Import audio...\n"
+           "• Editor: volume slider, Normalize button, fade in / fade out\n"
+           "• Settings → What to record: everything, only one app (e.g. a game),\n"
+           "   or everything except one app (e.g. leave Discord voices out)\n"
+           "• Closing the window now keeps the app in the tray so hotkeys keep working\n"
+           "   (click the tray icon to open it, right-click → Quit to close)\n"
+           "• Optional: auto-level new clips so they're all about the same volume (Settings)",
 }
 
 
@@ -1368,8 +1668,12 @@ def apply_dark_theme(root):
           foreground=[("disabled", C["muted"])])
     s.configure("Accent.TButton", background=C["accent"], foreground="#ffffff")
     s.map("Accent.TButton", background=[("disabled", C["panel"]), ("active", C["accent_hi"])])
+    try:      # row height from the real font size, so rows don't overlap on scaled (125-200%) displays
+        line = int(root.tk.call("font", "metrics", "{Segoe UI} 9", "-linespace"))
+    except Exception:
+        line = 16
     s.configure("Treeview", background=C["panel"], fieldbackground=C["panel"], foreground=C["fg"],
-                rowheight=24, borderwidth=0)
+                rowheight=max(24, int(line * 1.55)), borderwidth=0)
     s.map("Treeview", background=[("selected", C["sel"])], foreground=[("selected", "#ffffff")])
     s.configure("Treeview.Heading", background=C["panel_hi"], foreground=C["muted"], relief="flat",
                 font=("Segoe UI", 9, "bold"))
@@ -1381,6 +1685,17 @@ def apply_dark_theme(root):
     s.map("TCheckbutton", background=[("active", C["bg"])])
     s.configure("TSpinbox", fieldbackground=C["panel"], arrowcolor=C["fg"], background=C["panel"])
     s.configure("Vertical.TScrollbar", background=C["panel"], arrowcolor=C["muted"])
+    s.configure("TRadiobutton", background=C["bg"], indicatorbackground=C["panel"],
+                indicatorforeground=C["accent"])
+    s.map("TRadiobutton", background=[("active", C["bg"])])
+    s.configure("TEntry", fieldbackground=C["panel"], foreground=C["fg"])
+    s.configure("TCombobox", fieldbackground=C["panel"], background=C["panel"], foreground=C["fg"],
+                arrowcolor=C["fg"])
+    s.map("TCombobox", fieldbackground=[("readonly", C["panel"])], foreground=[("readonly", C["fg"])])
+    s.configure("Horizontal.TScale", background=C["accent"], troughcolor=C["panel"])
+    root.option_add("*TCombobox*Listbox.background", C["panel"])
+    root.option_add("*TCombobox*Listbox.foreground", C["fg"])
+    root.option_add("*TCombobox*Listbox.selectBackground", C["accent"])
     root.configure(bg=C["bg"])
     # plain tk widgets (Labels, Menus, Toplevels) created after this
     root.option_add("*Background", C["bg"])
@@ -1497,6 +1812,14 @@ def main():
             break
         time.sleep(0.1)
     else:
+        if not os.environ.get("SPR_UPDATED"):
+            try:                       # already open (maybe hidden in the tray): bring it up instead
+                if signal_running_copy():
+                    raise SystemExit
+            except SystemExit:
+                raise
+            except Exception:
+                pass
         r = tk.Tk()
         r.withdraw()
         if os.environ.get("SPR_UPDATED"):
@@ -1589,6 +1912,7 @@ class EditorPlayer:
         self.playing = False
         self.alive = True
         self.error = None
+        self.fx = None           # fx(block, first_frame) -> block: live volume / fades preview
         threading.Thread(target=self._run, daemon=True).start()
 
     def play(self, start, end):
@@ -1631,6 +1955,8 @@ class EditorPlayer:
                 if self.playing and i < end:
                     j = min(end, i + self.CHUNK)
                     block = self.audio[i:j]
+                    if self.fx:
+                        block = self.fx(block, i)
                     if block.shape[1] != out_ch:     # mono <-> stereo
                         mono = block.mean(axis=1, keepdims=True)
                         block = np.repeat(mono, out_ch, axis=1)
@@ -1663,6 +1989,8 @@ class ClipEditor:
         self.path = self.clip["path"]
         self.audio, self.rate = read_wav16(self.path)
         self.player = EditorPlayer(self.audio, self.rate)
+        self.player.fx = self.apply_fx
+        self.gain_db, self.fade_in, self.fade_out = 0.0, 0.0, 0.0
         self.drag = None
         self.was_playing = False
         self.last_snip = 0.0
@@ -1687,6 +2015,26 @@ class ClipEditor:
         self.times = ttk.Label(win, font=("Consolas", 10))
         self.times.pack(anchor="w", padx=12)
 
+        fx = ttk.Frame(win)
+        fx.pack(fill="x", padx=12, pady=(8, 0))
+        ttk.Label(fx, text="Volume").pack(side="left")
+        self.vol = tk.DoubleVar(value=0.0)
+        ttk.Scale(fx, from_=-20, to=20, variable=self.vol, length=200,
+                  command=lambda v: self.on_fx()).pack(side="left", padx=6)
+        self.vol_lbl = ttk.Label(fx, width=8, font=("Consolas", 10))
+        self.vol_lbl.pack(side="left")
+        ttk.Button(fx, text="0 dB", width=5, command=lambda: (self.vol.set(0), self.on_fx()),
+                   takefocus=0).pack(side="left")
+        ttk.Button(fx, text="Normalize", command=self.normalize, takefocus=0).pack(side="left", padx=4)
+        self.fi_var, self.fo_var = tk.StringVar(value="0"), tk.StringVar(value="0")
+        for label, var in (("Fade in", self.fi_var), ("Fade out", self.fo_var)):
+            ttk.Label(fx, text=label).pack(side="left", padx=(12, 4))
+            sb = ttk.Spinbox(fx, from_=0, to=5, increment=0.1, width=4, textvariable=var,
+                             command=self.on_fx, format="%.1f")
+            sb.pack(side="left")
+            sb.bind("<KeyRelease>", lambda e: self.on_fx())
+            ttk.Label(fx, text="s").pack(side="left", padx=(2, 0))
+
         row1 = ttk.Frame(win)
         row1.pack(fill="x", padx=12, pady=(8, 4))
         for text, cmd in [("▶ Play trimmed", self.play_selection), ("▶ From cursor", self.play_from_cursor),
@@ -1700,7 +2048,7 @@ class ClipEditor:
         self.restore_btn.pack(side="left")
         ttk.Button(row2, text="Close", command=self.close, takefocus=0).pack(side="right")
         ttk.Button(row2, text="Save as new clip", command=self.save_as_new, takefocus=0).pack(side="right", padx=4)
-        ttk.Button(row2, text="Save trim", style="Accent.TButton", command=self.save_trim,
+        ttk.Button(row2, text="Save changes", style="Accent.TButton", command=self.save_trim,
                    takefocus=0).pack(side="right")
 
         self.cv.bind("<Button-1>", self.on_press)
@@ -1715,7 +2063,7 @@ class ClipEditor:
         win.protocol("WM_DELETE_WINDOW", self.close)
 
         self.update_restore_btn()
-        self.redraw()
+        self.on_fx()
         dark_titlebar(win)
         win.deiconify()
         self.cv.focus_set()
@@ -1735,8 +2083,65 @@ class ClipEditor:
             mono = np.zeros(1, dtype=np.float32)
         parts = np.array_split(mono, self.W)
         self.peaks = [(float(p.min()) if len(p) else 0.0, float(p.max()) if len(p) else 0.0) for p in parts]
-        top = max(1.0, max(max(abs(a), abs(b)) for a, b in self.peaks))
-        self.scale = (self.H / 2 - 6) / top
+        self.scale = (self.H / 2 - 4) / 32768      # true scale, so volume changes are visible
+
+    # ------------------------------------------------------- volume / fades
+    @property
+    def fx_active(self):
+        return self.gain_db != 0 or self.fade_in > 0 or self.fade_out > 0
+
+    def on_fx(self):
+        self.gain_db = round(float(self.vol.get()), 1)
+        for attr, var in (("fade_in", self.fi_var), ("fade_out", self.fo_var)):
+            try:
+                setattr(self, attr, max(0.0, min(5.0, float(var.get() or 0))))
+            except ValueError:
+                pass
+        self.vol_lbl.config(text=f"{self.gain_db:+.1f} dB")
+        self.redraw()
+
+    def normalize(self):
+        seg = self.audio[self.start:self.end]
+        peak = int(np.abs(seg.astype(np.int32)).max()) if seg.size else 0
+        if peak < 1:
+            return
+        self.vol.set(max(-20.0, min(20.0, round(20 * np.log10(0.89 * 32767 / peak), 1))))
+        self.on_fx()
+
+    def gains(self, idx):
+        """Volume x fade envelope for the given frame numbers."""
+        g = np.full(len(idx), 10 ** (self.gain_db / 20), dtype=np.float32)
+        length = self.end - self.start
+        fi, fo = int(self.fade_in * self.rate), int(self.fade_out * self.rate)
+        if fi + fo > length > 0:                    # fades longer than the clip: shrink them
+            k = length / (fi + fo)
+            fi, fo = int(fi * k), int(fo * k)
+        if fi > 0:
+            m = (idx >= self.start) & (idx < self.start + fi)
+            g[m] *= (idx[m] - self.start) / fi
+        if fo > 0:
+            m = (idx > self.end - fo) & (idx < self.end)
+            g[m] *= (self.end - idx[m]) / fo
+        return g
+
+    def apply_fx(self, block, first):
+        if not self.fx_active or not len(block):
+            return block
+        g = self.gains(np.arange(first, first + len(block)))
+        return np.clip(block.astype(np.float32) * g[:, None], -32768, 32767).astype(np.int16)
+
+    def render(self):
+        """The kept part with volume and fades baked in."""
+        out = []
+        step = 1 << 20
+        for a in range(self.start, self.end, step):
+            b = min(self.end, a + step)
+            out.append(self.apply_fx(self.audio[a:b], a))
+        return np.concatenate(out) if out else self.audio[:0].copy()
+
+    @property
+    def has_changes(self):
+        return self.start != 0 or self.end != self.n or self.fx_active
 
     def x_of(self, frame):
         return frame / max(1, self.n) * self.W
@@ -1752,10 +2157,19 @@ class ClipEditor:
         cv.create_rectangle(0, 0, xs, self.H, fill="#121316", width=0)          # cut regions darker
         cv.create_rectangle(xe, 0, self.W, self.H, fill="#121316", width=0)
         cv.create_line(0, mid, self.W, mid, fill=C["border"])
+        if self.fx_active:
+            cols = ((np.arange(self.W) + 0.5) / self.W * self.n).astype(np.int64)
+            g = self.gains(cols)
+        else:
+            g = np.ones(self.W, dtype=np.float32)
+        lim = self.H / 2 - 1
         for x, (lo, hi) in enumerate(self.peaks):
             inside = xs <= x <= xe
-            cv.create_line(x, mid - hi * self.scale, x, mid - lo * self.scale + 1,
-                           fill=C["accent"] if inside else "#4a4c54")
+            k = float(g[x]) if inside else 1.0
+            top, bot = hi * k * self.scale, lo * k * self.scale
+            clipped = inside and max(abs(hi), abs(lo)) * k > 32767
+            cv.create_line(x, mid - min(lim, top), x, mid - max(-lim, bot) + 1,
+                           fill=(C["orange"] if clipped else C["accent"]) if inside else "#4a4c54")
         for x in (xs, xe):                                                       # trim handles
             cv.create_line(x, 0, x, self.H, fill=C["accent_hi"], width=2)
             cv.create_rectangle(x - 6, 0, x + 6, 12, fill=C["accent_hi"], width=0)
@@ -1871,14 +2285,18 @@ class ClipEditor:
         self.reset_marks()
         self.compute_peaks()
         self.update_restore_btn()
-        self.redraw()
+        self.vol.set(0)
+        self.fi_var.set("0")
+        self.fo_var.set("0")
+        self.on_fx()
 
     def save_trim(self):
-        if self.start == 0 and self.end == self.n:
-            messagebox.showinfo("Edit clip", "Nothing to trim yet - drag the red handles first.", parent=self.win)
+        if not self.has_changes:
+            messagebox.showinfo("Edit clip", "Nothing changed yet - trim it, change the volume or add a fade first.",
+                                parent=self.win)
             return
         self.player.stop()
-        trimmed = self.audio[self.start:self.end].copy()
+        trimmed = self.render()
         try:
             backup = original_backup_path(self.path)
             if not os.path.exists(backup):           # keep the very first original only
@@ -1890,11 +2308,11 @@ class ClipEditor:
             messagebox.showerror("Edit clip", f"Couldn't save:\n{e}", parent=self.win)
             return
         self.reload(trimmed)
-        self.app.set_status(f"Trimmed {self.clip['title']} to {fmt_time(len(trimmed) / self.rate)}", "green")
+        self.app.set_status(f"Saved {self.clip['title']} ({fmt_time(len(trimmed) / self.rate)})", "green")
 
     def save_as_new(self):
         self.player.stop()
-        part = self.audio[self.start:self.end].copy()
+        part = self.render()
         base = f"{self.clip['title']} (edit)"
         title, n = base, 2
         while os.path.exists(os.path.join(self.app.st["save_dir"], title + ".wav")):
@@ -1912,7 +2330,8 @@ class ClipEditor:
         backup = original_backup_path(self.path)
         if not os.path.exists(backup):
             return
-        if not messagebox.askyesno("Edit clip", "Put back the original, untrimmed clip?", parent=self.win):
+        if not messagebox.askyesno("Edit clip", "Put back the original clip, as it was before any edits?",
+                                   parent=self.win):
             return
         self.player.stop()
         try:
@@ -1929,6 +2348,631 @@ class ClipEditor:
         self.player.close()
         if self.win.winfo_exists():
             self.win.destroy()
+
+
+# ======================================================================= Windows helpers
+# Everything below talks to Windows through ctypes only, so updates (which run inside the
+# already-installed .exe) never need a new library.
+from ctypes import (POINTER, WINFUNCTYPE, Structure, byref, c_int, c_long, c_longlong, c_size_t,
+                    c_ssize_t, c_ubyte, c_uint, c_uint32, c_ulong, c_ushort, c_void_p, c_wchar, c_wchar_p,
+                    sizeof)
+
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_u32 = ctypes.WinDLL("user32", use_last_error=True)
+_sh32 = ctypes.WinDLL("shell32", use_last_error=True)
+_ole32 = ctypes.WinDLL("ole32")
+
+
+class GUID(Structure):
+    _fields_ = [("Data1", c_ulong), ("Data2", c_ushort), ("Data3", c_ushort), ("Data4", c_ubyte * 8)]
+
+
+def _guid(s):
+    a, b, c, d, e = s.strip("{}").split("-")
+    g = GUID(int(a, 16), int(b, 16), int(c, 16))
+    for i, byte in enumerate(bytes.fromhex(d + e)):
+        g.Data4[i] = byte
+    return g
+
+
+def _vcall(obj, index, argtypes=(), *args, restype=ctypes.HRESULT):
+    """Call method number `index` of a COM interface pointer."""
+    ptr = obj.value if isinstance(obj, c_void_p) else obj
+    vtbl = ctypes.cast(ptr, POINTER(POINTER(c_void_p)))[0]
+    return WINFUNCTYPE(restype, c_void_p, *argtypes)(vtbl[index])(ptr, *args)
+
+
+def _release(obj):
+    if obj and (obj.value if isinstance(obj, c_void_p) else obj):
+        _vcall(obj, 2, restype=c_ulong)
+
+
+class AppNotRunning(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- processes
+class PROCESSENTRY32W(Structure):
+    _fields_ = [("dwSize", c_ulong), ("cntUsage", c_ulong), ("th32ProcessID", c_ulong),
+                ("th32DefaultHeapID", c_size_t), ("th32ModuleID", c_ulong), ("cntThreads", c_ulong),
+                ("th32ParentProcessID", c_ulong), ("pcPriClassBase", c_long), ("dwFlags", c_ulong),
+                ("szExeFile", c_wchar * 260)]
+
+
+_k32.CreateToolhelp32Snapshot.restype = c_void_p
+_k32.Process32FirstW.argtypes = _k32.Process32NextW.argtypes = [c_void_p, POINTER(PROCESSENTRY32W)]
+_k32.CloseHandle.argtypes = [c_void_p]
+_k32.OpenProcess.restype = c_void_p
+_k32.GetExitCodeProcess.argtypes = [c_void_p, POINTER(c_ulong)]
+
+
+def list_processes():
+    """[(pid, parent_pid, exe_name)]"""
+    snap = _k32.CreateToolhelp32Snapshot(2, 0)          # TH32CS_SNAPPROCESS
+    out = []
+    if not snap or snap == c_void_p(-1).value:
+        return out
+    try:
+        e = PROCESSENTRY32W()
+        e.dwSize = sizeof(e)
+        ok = _k32.Process32FirstW(snap, byref(e))
+        while ok:
+            out.append((e.th32ProcessID, e.th32ParentProcessID, e.szExeFile))
+            ok = _k32.Process32NextW(snap, byref(e))
+    finally:
+        _k32.CloseHandle(snap)
+    return out
+
+
+def find_app_root_pid(exe):
+    """The top process of an app (e.g. the main Discord.exe, whose children play the audio)."""
+    exe = (exe or "").lower()
+    procs = [p for p in list_processes() if p[2].lower() == exe]
+    pids = {p[0] for p in procs}
+    roots = [p for p in procs if p[1] not in pids]
+    if not roots:
+        return None
+
+    def family(root):        # biggest process tree wins if several copies are running
+        tree, grew = {root}, True
+        while grew:
+            grew = False
+            for pid, ppid, _ in procs:
+                if ppid in tree and pid not in tree:
+                    tree.add(pid)
+                    grew = True
+        return len(tree)
+    return max((p[0] for p in roots), key=family)
+
+
+def pid_alive(pid):
+    h = _k32.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        code = c_ulong()
+        return bool(_k32.GetExitCodeProcess(h, byref(code))) and code.value == 259   # STILL_ACTIVE
+    finally:
+        _k32.CloseHandle(h)
+
+
+_ENUMPROC = WINFUNCTYPE(c_int, c_void_p, c_void_p)
+_u32.EnumWindows.argtypes = [_ENUMPROC, c_void_p]
+_u32.IsWindowVisible.argtypes = [c_void_p]
+_u32.GetWindowTextLengthW.argtypes = [c_void_p]
+_u32.GetWindowThreadProcessId.argtypes = [c_void_p, POINTER(c_ulong)]
+SKIP_APPS = {"explorer.exe", "textinputhost.exe", "applicationframehost.exe", "systemsettings.exe",
+             "shellexperiencehost.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+             "lockapp.exe", "python.exe", "pythonw.exe"}
+
+
+def list_window_apps():
+    """Exe names of apps that have a visible window right now (for the 'record only' picker)."""
+    pids = set()
+
+    def cb(hwnd, _):
+        if _u32.IsWindowVisible(hwnd) and _u32.GetWindowTextLengthW(hwnd) > 0:
+            pid = c_ulong()
+            _u32.GetWindowThreadProcessId(hwnd, byref(pid))
+            pids.add(pid.value)
+        return 1
+    _u32.EnumWindows(_ENUMPROC(cb), None)
+    me = os.path.basename(sys.executable).lower()
+    names = {exe for pid, _, exe in list_processes() if pid in pids}
+    return sorted((n for n in names if n.lower() not in SKIP_APPS and n.lower() != me), key=str.lower)
+
+
+# ------------------------------------------------------ per-app audio capture
+class WAVEFORMATEX(Structure):
+    _pack_ = 1
+    _fields_ = [("wFormatTag", c_ushort), ("nChannels", c_ushort), ("nSamplesPerSec", c_ulong),
+                ("nAvgBytesPerSec", c_ulong), ("nBlockAlign", c_ushort), ("wBitsPerSample", c_ushort),
+                ("cbSize", c_ushort)]
+
+
+class _LOOPBACK_PARAMS(Structure):        # AUDIOCLIENT_ACTIVATION_PARAMS
+    _fields_ = [("ActivationType", c_int), ("TargetProcessId", c_ulong), ("ProcessLoopbackMode", c_int)]
+
+
+class _PROPVARIANT_BLOB(Structure):
+    _fields_ = [("vt", c_ushort), ("r1", c_ushort), ("r2", c_ushort), ("r3", c_ushort),
+                ("cbSize", c_ulong), ("pBlobData", c_void_p)]
+
+
+IID_IAudioClient = _guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2")
+IID_IAudioCaptureClient = _guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317")
+_HANDLER_IIDS = {bytes(_guid(s)) for s in ("00000000-0000-0000-C000-000000000046",    # IUnknown
+                                           "94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90",    # IAgileObject
+                                           "41D949AB-9862-444A-80F6-C261334DA5EB")}   # completion handler
+_keep_alive = []     # COM callback objects Windows may still hold - never freed
+
+
+class _CompletionHandler:
+    QI = WINFUNCTYPE(c_long, c_void_p, POINTER(GUID), POINTER(c_void_p))
+    REF = WINFUNCTYPE(c_ulong, c_void_p)
+    ACT = WINFUNCTYPE(c_long, c_void_p, c_void_p)
+
+    class VT(Structure):
+        pass
+    VT._fields_ = [("qi", QI), ("addref", REF), ("release", REF), ("done", ACT)]
+
+    def __init__(self):
+        self.done = threading.Event()
+
+        def qi(this, riid, ppv):
+            if bytes(riid.contents) in _HANDLER_IIDS:
+                ppv[0] = this
+                return 0
+            ppv[0] = None
+            return -2147467262                              # E_NOINTERFACE
+
+        def completed(this, op):
+            self.done.set()
+            return 0
+        self.vt = self.VT(self.QI(qi), self.REF(lambda this: 1), self.REF(lambda this: 1), self.ACT(completed))
+        self.obj = (c_void_p * 1)(ctypes.cast(ctypes.pointer(self.vt), c_void_p))
+        self.ptr = ctypes.cast(self.obj, c_void_p)
+        _keep_alive.append(self)
+
+
+def activate_process_loopback(pid, include):
+    """IAudioClient that hears only one app's process tree (include) or everything but it."""
+    params = _LOOPBACK_PARAMS(1, pid, 0 if include else 1)
+    pv = _PROPVARIANT_BLOB(65, 0, 0, 0, sizeof(params), ctypes.cast(ctypes.pointer(params), c_void_p))
+    handler = _CompletionHandler()
+    op = c_void_p()
+    fn = ctypes.WinDLL("Mmdevapi").ActivateAudioInterfaceAsync
+    fn.restype = ctypes.HRESULT
+    fn.argtypes = [c_wchar_p, POINTER(GUID), POINTER(_PROPVARIANT_BLOB), c_void_p, POINTER(c_void_p)]
+    fn("VAD\\Process_Loopback", byref(IID_IAudioClient), byref(pv), handler.ptr, byref(op))
+    try:
+        if not handler.done.wait(5):
+            raise TimeoutError("Windows didn't answer")
+        hr, client = c_long(), c_void_p()
+        _vcall(op, 3, (POINTER(c_long), POINTER(c_void_p)), byref(hr), byref(client))
+    finally:
+        _release(op)
+    if hr.value < 0:
+        raise OSError(f"needs Windows 10 (2004) or newer [0x{hr.value & 0xFFFFFFFF:08X}]")
+    return client
+
+
+class ProcessCapture:
+    """Records one app (include=True) or everything except one app, on its own thread,
+    handing 16-bit PCM bytes to on_data."""
+
+    def __init__(self, pid, include, rate, channels, on_data):
+        self.pid, self.include, self.rate, self.ch, self.on_data = pid, include, rate, channels, on_data
+        self.error = None
+        self.ready = threading.Event()
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        if not self.ready.wait(8):
+            self.stopping.set()
+            raise RuntimeError(self.error or "timed out")
+        if self.error:
+            raise RuntimeError(self.error)
+
+    @property
+    def alive(self):
+        return self.thread.is_alive() and not self.error
+
+    def close(self):
+        self.stopping.set()
+        self.thread.join(2)
+
+    def _run(self):
+        _ole32.CoInitializeEx(None, 0)
+        client = c_void_p()
+        capture = c_void_p()
+        evt = None
+        try:
+            client = activate_process_loopback(self.pid, self.include)
+            ch, rate = self.ch, self.rate
+            wfx = WAVEFORMATEX(1, ch, rate, rate * ch * 2, ch * 2, 16, 0)
+            flags = 0x00020000 | 0x00040000 | 0x80000000 | 0x08000000   # loopback|event|autoconvert|src quality
+            _vcall(client, 3, (c_int, c_ulong, c_longlong, c_longlong, POINTER(WAVEFORMATEX), c_void_p),
+                   0, flags, 2_000_000, 0, byref(wfx), None)
+            _k32.CreateEventW.restype = c_void_p
+            evt = _k32.CreateEventW(None, False, False, None)
+            _vcall(client, 13, (c_void_p,), evt)
+            _vcall(client, 14, (POINTER(GUID), POINTER(c_void_p)), byref(IID_IAudioCaptureClient), byref(capture))
+            _vcall(client, 10)                                            # Start
+            self.ready.set()
+            _k32.WaitForSingleObject.argtypes = [c_void_p, c_ulong]
+            block = ch * 2
+            while not self.stopping.is_set():
+                _k32.WaitForSingleObject(evt, 200)
+                while True:
+                    n = c_uint32()
+                    _vcall(capture, 5, (POINTER(c_uint32),), byref(n))
+                    if not n.value:
+                        break
+                    data, frames, fl = c_void_p(), c_uint32(), c_ulong()
+                    _vcall(capture, 3, (POINTER(c_void_p), POINTER(c_uint32), POINTER(c_ulong), c_void_p, c_void_p),
+                           byref(data), byref(frames), byref(fl), None, None)
+                    size = frames.value * block
+                    chunk = bytes(size) if (fl.value & 2 or not data.value) else ctypes.string_at(data, size)
+                    _vcall(capture, 4, (c_uint32,), frames)
+                    if size:
+                        self.on_data(chunk)
+        except Exception as e:
+            self.error = str(e) or e.__class__.__name__
+        finally:
+            self.ready.set()
+            try:
+                if client:
+                    _vcall(client, 11)                                    # Stop
+            except Exception:
+                pass
+            _release(capture)
+            _release(client)
+            if evt:
+                _k32.CloseHandle(evt)
+
+
+# ------------------------------------------------- decoding mp3 / m4a / ... files
+AUDIO_EXTS = (".wav", ".mp3", ".m4a", ".aac", ".wma", ".flac", ".ogg", ".opus", ".mp4", ".aif", ".aiff")
+MAX_IMPORT_SECONDS = 15 * 60
+_MF_MAJOR = _guid("48eba18e-f8c9-4687-bf11-0a74c9f96a8f")
+_MF_SUBTYPE = _guid("f7e34c9a-42e8-4714-b74b-cb29d72c35e5")
+_MF_AUDIO = _guid("73647561-0000-0010-8000-00AA00389B71")
+_MF_PCM = _guid("00000001-0000-0010-8000-00AA00389B71")
+_MF_BITS = _guid("f2deb57f-40fa-4764-aa33-ed4f2d1ff669")
+_MF_CHANNELS = _guid("37e48bf5-645e-4c5b-89de-ada9e29b696a")
+_MF_RATE = _guid("5faeeae7-0290-4c31-9e8a-c534f68d9dba")
+
+
+def decode_with_windows(path):
+    """Decode any audio file Windows understands (Media Foundation) to 16-bit PCM."""
+    _ole32.CoInitializeEx(None, 0)
+    mfplat, mfrw = ctypes.WinDLL("mfplat"), ctypes.WinDLL("mfreadwrite")
+    mfplat.MFStartup.restype = ctypes.HRESULT
+    mfplat.MFStartup(0x20070, 0)
+    reader = c_void_p()
+    FIRST_AUDIO = 0xFFFFFFFD
+    try:
+        mfrw.MFCreateSourceReaderFromURL.argtypes = [c_wchar_p, c_void_p, POINTER(c_void_p)]
+        mfrw.MFCreateSourceReaderFromURL.restype = c_long
+        hr = mfrw.MFCreateSourceReaderFromURL(os.path.abspath(path), None, byref(reader))
+        if hr < 0:
+            raise ValueError("Windows can't read this file type" +
+                             (" (for .ogg/.opus install 'Web Media Extensions' from the Microsoft Store)"
+                              if path.lower().endswith((".ogg", ".opus")) else ""))
+        _vcall(reader, 4, (c_ulong, c_int), 0xFFFFFFFE, 0)
+        _vcall(reader, 4, (c_ulong, c_int), FIRST_AUDIO, 1)
+        mt = c_void_p()
+        mfplat.MFCreateMediaType.restype = ctypes.HRESULT
+        mfplat.MFCreateMediaType(byref(mt))
+        try:
+            _vcall(mt, 24, (POINTER(GUID), POINTER(GUID)), byref(_MF_MAJOR), byref(_MF_AUDIO))
+            _vcall(mt, 24, (POINTER(GUID), POINTER(GUID)), byref(_MF_SUBTYPE), byref(_MF_PCM))
+            _vcall(mt, 21, (POINTER(GUID), c_uint32), byref(_MF_BITS), 16)
+            _vcall(reader, 7, (c_ulong, c_void_p, c_void_p), FIRST_AUDIO, None, mt)
+        finally:
+            _release(mt)
+        cur, ch, rate = c_void_p(), c_uint32(), c_uint32()
+        _vcall(reader, 6, (c_ulong, POINTER(c_void_p)), FIRST_AUDIO, byref(cur))
+        try:
+            _vcall(cur, 7, (POINTER(GUID), POINTER(c_uint32)), byref(_MF_CHANNELS), byref(ch))
+            _vcall(cur, 7, (POINTER(GUID), POINTER(c_uint32)), byref(_MF_RATE), byref(rate))
+        finally:
+            _release(cur)
+        limit = MAX_IMPORT_SECONDS * rate.value * ch.value * 2
+        parts, total = [], 0
+        while True:
+            idx, flags, ts, sample = c_ulong(), c_ulong(), c_longlong(), c_void_p()
+            _vcall(reader, 9, (c_ulong, c_ulong, POINTER(c_ulong), POINTER(c_ulong), POINTER(c_longlong),
+                               POINTER(c_void_p)), FIRST_AUDIO, 0, byref(idx), byref(flags), byref(ts), byref(sample))
+            if sample:
+                buf = c_void_p()
+                try:
+                    _vcall(sample, 41, (POINTER(c_void_p),), byref(buf))
+                    p, mx, cl = c_void_p(), c_ulong(), c_ulong()
+                    _vcall(buf, 3, (POINTER(c_void_p), POINTER(c_ulong), POINTER(c_ulong)), byref(p), byref(mx), byref(cl))
+                    parts.append(ctypes.string_at(p, cl.value))
+                    total += cl.value
+                    _vcall(buf, 4)
+                finally:
+                    _release(buf)
+                    _release(sample)
+                if total > limit:
+                    raise ValueError(f"longer than {MAX_IMPORT_SECONDS // 60} minutes")
+            if flags.value & 2:                                           # end of stream
+                break
+    finally:
+        _release(reader)
+        mfplat.MFShutdown()
+    data = b"".join(parts)
+    n = ch.value
+    data = data[:len(data) - len(data) % (2 * n)]
+    return np.frombuffer(data, dtype=np.int16).reshape(-1, n).copy(), rate.value
+
+
+def decode_audio_file(path):
+    audio = rate = None
+    if path.lower().endswith(".wav"):
+        try:
+            audio, rate = read_wav16(path)
+        except Exception:
+            audio = None
+    if audio is None:
+        audio, rate = decode_with_windows(path)
+    if audio.shape[1] > 2:                                  # surround -> stereo
+        mono = audio.astype(np.float32).mean(axis=1, keepdims=True)
+        audio = np.repeat(mono, 2, axis=1).astype(np.int16)
+    if len(audio) > MAX_IMPORT_SECONDS * rate:
+        raise ValueError(f"longer than {MAX_IMPORT_SECONDS // 60} minutes")
+    return audio, rate
+
+
+def normalize_peak(audio, target=0.89, max_gain_db=20.0):
+    """Scale so the loudest sample sits at about -1 dB."""
+    if audio.size == 0:
+        return audio
+    peak = int(np.abs(audio.astype(np.int32)).max())
+    if peak < 1:
+        return audio
+    g = min(10 ** (max_gain_db / 20), target * 32767 / peak)
+    return np.clip(audio.astype(np.float32) * g, -32768, 32767).astype(np.int16)
+
+
+def clean_title(s):
+    s = "".join(ch for ch in s if ch not in '<>:"/\\|?*' and ord(ch) >= 32)
+    return s.strip().strip(".").strip()[:100]
+
+
+def unique_clip_path(folder, title, ext=".wav"):
+    path, n = os.path.join(folder, title + ext), 2
+    while os.path.exists(path):
+        path, n = os.path.join(folder, f"{title} ({n}){ext}"), n + 1
+    return path
+
+
+# ------------------------------------------------------------- drag & drop
+_WNDPROC = WINFUNCTYPE(c_ssize_t, c_void_p, c_uint, c_size_t, c_ssize_t)
+_u32.SetWindowLongPtrW.restype = c_void_p
+_u32.SetWindowLongPtrW.argtypes = [c_void_p, c_int, c_void_p]
+_u32.CallWindowProcW.restype = c_ssize_t
+_u32.CallWindowProcW.argtypes = [c_void_p, c_void_p, c_uint, c_size_t, c_ssize_t]
+_sh32.DragQueryFileW.argtypes = [c_void_p, c_uint, c_wchar_p, c_uint]
+_sh32.DragQueryFileW.restype = c_uint
+_sh32.DragFinish.argtypes = [c_void_p]
+_sh32.DragAcceptFiles.argtypes = [c_void_p, c_int]
+
+
+def enable_file_drop(tk_window, on_files):
+    """Let files be dragged from Explorer onto a Tk window; on_files(list_of_paths) runs on the Tk thread."""
+    tk_window.update_idletasks()
+    _u32.GetParent.argtypes = [c_void_p]
+    _u32.GetParent.restype = c_void_p
+    hwnd = _u32.GetParent(c_void_p(tk_window.winfo_id()))
+    try:   # also allow drops when the app runs as administrator
+        _u32.ChangeWindowMessageFilterEx.argtypes = [c_void_p, c_uint, c_ulong, c_void_p]
+        for msg in (0x233, 0x4A, 0x49):
+            _u32.ChangeWindowMessageFilterEx(hwnd, msg, 1, None)
+    except Exception:
+        pass
+    old = None
+
+    def proc(h, msg, wp, lp):
+        if msg == 0x233:                                            # WM_DROPFILES
+            try:
+                hdrop = c_void_p(wp)
+                paths = []
+                for i in range(_sh32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)):
+                    n = _sh32.DragQueryFileW(hdrop, i, None, 0)
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    _sh32.DragQueryFileW(hdrop, i, buf, n + 1)
+                    paths.append(buf.value)
+                _sh32.DragFinish(hdrop)
+                on_files(paths)
+            except Exception as e:
+                print("drop failed:", e)
+            return 0
+        return _u32.CallWindowProcW(old, h, msg, wp, lp)
+    cb = _WNDPROC(proc)
+    _keep_alive.append(cb)
+    old = _u32.SetWindowLongPtrW(hwnd, -4, ctypes.cast(cb, c_void_p))   # GWLP_WNDPROC
+    _sh32.DragAcceptFiles(hwnd, 1)
+    return hwnd
+
+
+# ---------------------------------------------------------------- tray icon
+TRAY_CLASS = "SoundpadRecorderTray"
+WM_TRAY = 0x8001          # WM_APP + 1: icon clicked
+WM_TRAY_SHOW = 0x8002     # WM_APP + 2: "show yourself" (sent by a second copy of the app)
+
+
+class NOTIFYICONDATAW(Structure):
+    _fields_ = [("cbSize", c_ulong), ("hWnd", c_void_p), ("uID", c_uint), ("uFlags", c_uint),
+                ("uCallbackMessage", c_uint), ("hIcon", c_void_p), ("szTip", c_wchar * 128),
+                ("dwState", c_ulong), ("dwStateMask", c_ulong), ("szInfo", c_wchar * 256),
+                ("uVersion", c_uint), ("szInfoTitle", c_wchar * 64), ("dwInfoFlags", c_ulong),
+                ("guidItem", GUID), ("hBalloonIcon", c_void_p)]
+
+
+class WNDCLASSW(Structure):
+    _fields_ = [("style", c_uint), ("lpfnWndProc", _WNDPROC), ("cbClsExtra", c_int), ("cbWndExtra", c_int),
+                ("hInstance", c_void_p), ("hIcon", c_void_p), ("hCursor", c_void_p), ("hbrBackground", c_void_p),
+                ("lpszMenuName", c_wchar_p), ("lpszClassName", c_wchar_p)]
+
+
+class _MSG(Structure):
+    _fields_ = [("hwnd", c_void_p), ("message", c_uint), ("wParam", c_size_t), ("lParam", c_ssize_t),
+                ("time", c_ulong), ("x", c_long), ("y", c_long)]
+
+
+class _POINT(Structure):
+    _fields_ = [("x", c_long), ("y", c_long)]
+
+
+def _tray_icon_file():
+    """Write the embedded logo as a .ico (PNG inside) so Windows can load it."""
+    import base64
+    import struct
+    png = base64.b64decode(ICON_PNG_32)
+    ico = struct.pack("<HHH", 0, 1, 1) + struct.pack("<BBBBHHII", 32, 32, 0, 0, 1, 32, len(png), 22) + png
+    os.makedirs(DATA_DIR, exist_ok=True)
+    path = os.path.join(DATA_DIR, "tray.ico")
+    with open(path, "wb") as f:
+        f.write(ico)
+    return path
+
+
+class TrayIcon:
+    """Notification-area icon with Open / Quit, running its own little Windows message loop."""
+
+    def __init__(self, tooltip, on_open, on_quit):
+        self.tooltip, self.on_open, self.on_quit = tooltip, on_open, on_quit
+        self.hwnd = None
+        self.success = False
+        self.ready = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+        self.ready.wait(3)
+
+    def _nid(self):
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = sizeof(nid)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        return nid
+
+    def _add(self):
+        nid = self._nid()
+        nid.uFlags = 1 | 2 | 4                             # message | icon | tip
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = self.hicon
+        nid.szTip = self.tooltip[:127]
+        return _sh32.Shell_NotifyIconW(0, byref(nid))       # NIM_ADD
+
+    def _menu(self):
+        m = _u32.CreatePopupMenu()
+        _u32.AppendMenuW(m, 0, 1, f"Open {APP_NAME}")
+        _u32.AppendMenuW(m, 0x800, 0, None)                  # separator
+        _u32.AppendMenuW(m, 0, 2, "Quit (hotkeys stop working)")
+        _u32.SetMenuDefaultItem(m, 1, 0)
+        pt = _POINT()
+        _u32.GetCursorPos(byref(pt))
+        _u32.SetForegroundWindow(self.hwnd)
+        cmd = _u32.TrackPopupMenu(m, 0x100 | 0x2, pt.x, pt.y, 0, self.hwnd, None)   # RETURNCMD|RIGHTBUTTON
+        _u32.PostMessageW(self.hwnd, 0, 0, 0)
+        _u32.DestroyMenu(m)
+        if cmd == 1:
+            self.on_open()
+        elif cmd == 2:
+            self.on_quit()
+
+    def _run(self):
+        try:
+            for name, args, res in [
+                    ("DefWindowProcW", [c_void_p, c_uint, c_size_t, c_ssize_t], c_ssize_t),
+                    ("CreateWindowExW", [c_ulong, c_wchar_p, c_wchar_p, c_ulong, c_int, c_int, c_int, c_int,
+                                         c_void_p, c_void_p, c_void_p, c_void_p], c_void_p),
+                    ("LoadImageW", [c_void_p, c_wchar_p, c_uint, c_int, c_int, c_uint], c_void_p),
+                    ("CreatePopupMenu", [], c_void_p),
+                    ("AppendMenuW", [c_void_p, c_uint, c_size_t, c_wchar_p], c_int),
+                    ("SetMenuDefaultItem", [c_void_p, c_uint, c_uint], c_int),
+                    ("TrackPopupMenu", [c_void_p, c_uint, c_int, c_int, c_int, c_void_p, c_void_p], c_int),
+                    ("DestroyMenu", [c_void_p], c_int), ("SetForegroundWindow", [c_void_p], c_int),
+                    ("PostMessageW", [c_void_p, c_uint, c_size_t, c_ssize_t], c_int),
+                    ("GetMessageW", [POINTER(_MSG), c_void_p, c_uint, c_uint], c_int),
+                    ("TranslateMessage", [POINTER(_MSG)], c_int),
+                    ("DispatchMessageW", [POINTER(_MSG)], c_ssize_t),
+                    ("DestroyWindow", [c_void_p], c_int), ("RegisterWindowMessageW", [c_wchar_p], c_uint),
+                    ("RegisterClassW", [POINTER(WNDCLASSW)], c_ushort), ("GetSystemMetrics", [c_int], c_int)]:
+                f = getattr(_u32, name)
+                f.argtypes, f.restype = args, res
+            _sh32.Shell_NotifyIconW.argtypes = [c_ulong, POINTER(NOTIFYICONDATAW)]
+            taskbar_created = _u32.RegisterWindowMessageW("TaskbarCreated")
+
+            def proc(h, msg, wp, lp):
+                try:
+                    if msg == WM_TRAY:
+                        if lp in (0x202, 0x203):                     # left click / double click
+                            self.on_open()
+                        elif lp == 0x205:                            # right click
+                            self._menu()
+                        return 0
+                    if msg == WM_TRAY_SHOW:
+                        self.on_open()
+                        return 0
+                    if msg == taskbar_created:                       # Explorer restarted
+                        self._add()
+                        return 0
+                    if msg == 0x0002:                                # WM_DESTROY
+                        _sh32.Shell_NotifyIconW(2, byref(self._nid()))
+                        _u32.PostQuitMessage(0)
+                        return 0
+                except Exception as e:
+                    print("tray:", e)
+                return _u32.DefWindowProcW(h, msg, wp, lp)
+            self._proc = _WNDPROC(proc)
+            _keep_alive.append(self._proc)
+            _k32.GetModuleHandleW.restype = c_void_p
+            hinst = _k32.GetModuleHandleW(None)
+            wc = WNDCLASSW()
+            wc.lpfnWndProc = self._proc
+            wc.hInstance = hinst
+            wc.lpszClassName = TRAY_CLASS
+            _u32.RegisterClassW(byref(wc))
+            self.hwnd = _u32.CreateWindowExW(0, TRAY_CLASS, TRAY_CLASS, 0, 0, 0, 0, 0, None, None, hinst, None)
+            size = _u32.GetSystemMetrics(49) or 16                      # SM_CXSMICON
+            self.hicon = _u32.LoadImageW(None, _tray_icon_file(), 1, size, size, 0x10)   # LR_LOADFROMFILE
+            if not self.hicon:
+                _u32.LoadIconW.restype = c_void_p
+                self.hicon = _u32.LoadIconW(None, c_void_p(32512))
+            self.success = bool(self.hwnd and self._add())
+            self.ready.set()
+            msg = _MSG()
+            while _u32.GetMessageW(byref(msg), None, 0, 0) > 0:
+                _u32.TranslateMessage(byref(msg))
+                _u32.DispatchMessageW(byref(msg))
+        except Exception as e:
+            print("tray failed:", e)
+        finally:
+            self.success = False             # loop ended (or never started): no icon any more
+            self.ready.set()
+
+    @property
+    def working(self):
+        return self.success
+
+    def close(self):
+        if self.hwnd:
+            _u32.PostMessageW(self.hwnd, 0x0010, 0, 0)               # WM_CLOSE -> destroy -> icon removed
+
+
+def signal_running_copy():
+    """Ask an already-running copy (maybe hidden in the tray) to show its window."""
+    _u32.FindWindowW.restype = c_void_p
+    _u32.FindWindowW.argtypes = [c_wchar_p, c_wchar_p]
+    h = _u32.FindWindowW(TRAY_CLASS, None)
+    if h:
+        _u32.PostMessageW.argtypes = [c_void_p, c_uint, c_size_t, c_ssize_t]
+        return bool(_u32.PostMessageW(h, WM_TRAY_SHOW, 0, 0))
+    return False
 
 
 # ---- embedded app icon (generated from logo; used for window + taskbar) ----
