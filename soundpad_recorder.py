@@ -29,7 +29,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.7"        # bump this before running make_update.py
+VERSION = "1.7.1"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -329,6 +329,7 @@ class App:
             self.root.after(400, self.show_help)
         if os.environ.get("SPR_UPDATED"):
             self.set_status(f"Updated to v{VERSION} ✓", "green")
+        threading.Thread(target=cleanup_stale_temp_dirs, daemon=True).start()
         if self.st.get("auto_update_check", True) and getattr(sys, "frozen", False):
             self.root.after(3000, lambda: self.check_online(silent=True))
 
@@ -397,7 +398,10 @@ class App:
         messagebox.showinfo(APP_NAME, f"Update v{ver} installed. The app will now restart.")
         import subprocess
         self.quit()
-        subprocess.Popen([sys.executable, "--restart"], close_fds=True)
+        # Start a fully independent copy: without this the new process reuses this one's
+        # temp folder, and Windows shows "Failed to remove temporary directory" on exit.
+        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+        subprocess.Popen([sys.executable, "--restart"], close_fds=True, env=env)
         return True
 
     def more_menu(self, button):
@@ -1455,6 +1459,31 @@ def write_wav16(path, audio, rate):
         os.remove(tmp)
         raise PermissionError("The file is in use (is Soundpad playing it?). "
                               "Stop playback with your stop key and try again.")
+
+
+def cleanup_stale_temp_dirs():
+    """Remove leftover _MEI* folders from earlier runs of *this* app (each is ~40 MB).
+    Only touches folders that contain our audio library + icon, aren't the current run's,
+    and are over a minute old. Folders still in use simply fail to delete and are skipped."""
+    if not getattr(sys, "frozen", False):
+        return 0
+    import glob
+    import shutil
+    import tempfile
+    me = os.path.normcase(os.path.abspath(getattr(sys, "_MEIPASS", "")))
+    removed = 0
+    for d in glob.glob(os.path.join(tempfile.gettempdir(), "_MEI*")):
+        try:
+            if os.path.normcase(os.path.abspath(d)) == me or not os.path.isdir(d):
+                continue
+            ours = os.path.exists(os.path.join(d, "icon.ico")) and glob.glob(os.path.join(d, "_portaudiowpatch*"))
+            if not ours or time.time() - os.path.getmtime(d) < 60:
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+            removed += not os.path.exists(d)
+        except Exception:
+            pass
+    return removed
 
 
 def fmt_time(sec):
