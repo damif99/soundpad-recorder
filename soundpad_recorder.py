@@ -29,7 +29,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.7.1"        # bump this before running make_update.py
+VERSION = "1.7.2"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -329,9 +329,61 @@ class App:
             self.root.after(400, self.show_help)
         if os.environ.get("SPR_UPDATED"):
             self.set_status(f"Updated to v{VERSION} ✓", "green")
+        self.root.after(900, self.announce_updates)
         threading.Thread(target=cleanup_stale_temp_dirs, daemon=True).start()
         if self.st.get("auto_update_check", True) and getattr(sys, "frozen", False):
             self.root.after(3000, lambda: self.check_online(silent=True))
+
+    def announce_updates(self):
+        """After an update, show one 'What's new' popup per new version. Never on a fresh install."""
+        last = self.st.get("last_seen_version")
+        if last is None:
+            # First run of a version that tracks this. A brand-new user (help not seen yet)
+            # gets nothing; someone who already used an older version gets this version's notes.
+            todo = [VERSION] if self.st.get("seen_help") and VERSION in CHANGELOG else []
+        else:
+            todo = versions_to_announce(last)
+        if version_tuple(last or "0") != version_tuple(VERSION):
+            self.st["last_seen_version"] = VERSION
+            save_state(self.st)
+        self.show_whats_new(todo)
+
+    def show_whats_new(self, versions, i=0):
+        if i >= len(versions):
+            return
+        v, total = versions[i], len(versions)
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title(f"What's new in v{v}" + (f"  ({i + 1} of {total})" if total > 1 else ""))
+        win.resizable(False, False)
+        win.transient(self.root)
+        self.whats_new_win = win
+        ttk.Label(win, text=f"Updated to v{v}" if total == 1 else f"New in v{v}",
+                  font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=18, pady=(14, 6))
+        ttk.Label(win, text=CHANGELOG[v], justify="left", wraplength=700).pack(anchor="w", padx=18)
+        row = ttk.Frame(win)
+        row.pack(fill="x", padx=18, pady=(14, 14))
+        last = i + 1 >= total
+
+        def go(skip=False):
+            win.destroy()
+            if not skip:
+                self.show_whats_new(versions, i + 1)
+        btn = ttk.Button(row, text="OK" if last else f"Next ({i + 2} of {total}) →",
+                         style="Accent.TButton", command=go)
+        btn.pack(side="right")
+        if not last:
+            ttk.Button(row, text="Skip all", command=lambda: go(skip=True)).pack(side="right", padx=6)
+        win.protocol("WM_DELETE_WINDOW", lambda: go(skip=True))
+        win.bind("<Return>", lambda e: go())
+        win.bind("<Escape>", lambda e: go(skip=True))
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - win.winfo_reqwidth()) // 2)
+        y = self.root.winfo_rooty() + 80
+        win.geometry(f"+{x}+{y}")
+        dark_titlebar(win)
+        win.deiconify()
+        btn.focus_set()
 
     def script_version_notice(self):
         """Updates only apply to the .exe; the .py script always runs its own code."""
@@ -1244,6 +1296,37 @@ UPDATE_DIR = os.path.join(DATA_DIR, "app")
 
 def keyname(k):
     return k.upper() if k else "OFF"
+
+
+# Shown once after updating, one popup per version the user skipped (oldest first).
+CHANGELOG = {
+    "1.4": "• The app now checks GitHub for updates by itself\n"
+           "• A yellow bar appears when a new version is out - click Install now",
+    "1.5": "• Dark mode\n"
+           "• New app logo\n"
+           "• Shift/Ctrl+click to select several clips and delete them at once\n"
+           "• More → Create desktop shortcut",
+    "1.6": "• Sort the list: click the ★, Recorded clip or Hotkey header (click again to flip ▲/▼)\n"
+           "• Favorites: click a clip's ☆ to make it ★\n"
+           "• Favorites are protected - they can't be deleted until you unfavorite them",
+    "1.7": "• Clip editor: right-click a clip → ✂ Edit clip...\n"
+           "   - drag the red handles to trim, click/drag the waveform to scrub\n"
+           "   - Space plays/stops, [ and ] set start/end at the cursor\n"
+           "   - Save trim (original is backed up - Restore original undoes it)\n"
+           "   - or Save as new clip to keep the original\n"
+           "• Double-clicking only plays when you double-click an actual clip",
+    "1.7.1": "• Fixed the \"Failed to remove temporary directory\" warning after updates\n"
+             "• The app now cleans up its own leftover temp files",
+    "1.7.2": "• After an update, the app shows what's new (these popups!)\n"
+             "   - one per version if you skipped a few",
+}
+
+
+def versions_to_announce(last_seen, current=None):
+    """Changelog versions newer than last_seen, up to the running version, oldest first."""
+    cur = version_tuple(current or VERSION)
+    lo = version_tuple(last_seen)
+    return sorted((v for v in CHANGELOG if lo < version_tuple(v) <= cur), key=version_tuple)
 
 
 def version_tuple(v):
