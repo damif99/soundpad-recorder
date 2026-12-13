@@ -329,11 +329,24 @@ class App:
             self.root.after(400, self.show_help)
         if os.environ.get("SPR_UPDATED"):
             self.set_status(f"Updated to v{VERSION} ✓", "green")
-        if self.st.get("auto_update_check", True):
+        if self.st.get("auto_update_check", True) and getattr(sys, "frozen", False):
             self.root.after(3000, lambda: self.check_online(silent=True))
+
+    def script_version_notice(self):
+        """Updates only apply to the .exe; the .py script always runs its own code."""
+        if getattr(sys, "frozen", False):
+            return False
+        messagebox.showinfo(APP_NAME, "You're running the Python script version of the app, which can't "
+                            "update itself - it always runs soundpad_recorder.py as it is.\n\n"
+                            "Use \"Soundpad Recorder.exe\" instead (that's what gets updates), or "
+                            f"update the script with git pull from github.com/{GITHUB_REPO}.")
+        return True
 
     # ------------------------------------------------------- online updates
     def check_online(self, silent=False):
+        if not silent and self.script_version_notice():
+            return
+
         def work():
             try:
                 ver, url, page = fetch_latest_release()
@@ -424,6 +437,8 @@ class App:
                                  f"Send to → Desktop (create shortcut).\n\n{r.stderr.strip()[:300]}")
 
     def install_update_dialog(self):
+        if self.script_version_notice():
+            return
         from tkinter import filedialog
         path = filedialog.askopenfilename(
             parent=self.root, title="Choose a Soundpad Recorder update",

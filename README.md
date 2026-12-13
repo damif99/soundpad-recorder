@@ -8,6 +8,8 @@
 
 👉 **[Download the latest version](../../releases/latest)** — grab `Soundpad-Recorder-vX.Y.zip`, unzip, and run `Soundpad Recorder.exe`.
 
+> ⚠️ **Don't use the green "Code → Download ZIP" button** — that's the source code, not the app, and it can't update itself. Use the **Releases** link above.
+
 No Python or anything else to install. You only need **Soundpad (Steam)** set up as your mic as usual, on Windows 10 or 11.
 
 > Windows may say *"Windows protected your PC"* because the app isn't code-signed. Click **More info → Run anyway**.
