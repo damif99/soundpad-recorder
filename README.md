@@ -1,0 +1,87 @@
+# Soundpad Recorder
+
+**Instant replay for your soundboard.** Clip the last few seconds of whatever your PC is playing and it lands straight in [Soundpad](https://store.steampowered.com/app/629520/Soundpad/) with its own hotkey — ready to play through your mic in Discord or games.
+
+## Download
+
+👉 **[Download the latest version](../../releases/latest)** — grab `Soundpad Recorder.zip`, unzip, and run `Soundpad Recorder.exe`.
+
+No Python or anything else to install. You only need **Soundpad (Steam)** set up as your mic as usual, on Windows 10 or 11.
+
+> Windows may say *"Windows protected your PC"* because the app isn't code-signed. Click **More info → Run anyway**.
+
+## How it works
+
+The app keeps listening to your PC audio in the background. Press a key and the last few seconds are saved:
+
+| Key | Does |
+| --- | --- |
+| **F9** | Save the **last 5 seconds** |
+| **F10** | Save the **last 10 seconds** |
+| **F6** / **F7** | Manual record **start** / **stop** (up to 5 min) |
+| **F8** | Stop whatever Soundpad is playing |
+| **Ctrl+Alt+1, 2, 3 …** | Play your saved clips (each new clip gets the next free one) |
+
+Every saved clip is:
+1. saved as a `.wav` (default: `Documents\Soundpad Recordings`),
+2. added to your Soundpad list automatically,
+3. given its own play hotkey, which plays it through Soundpad (speakers + mic).
+
+All keys can be rebound in **Settings** — click a key's button and press the combo you want. You can also set clip lengths, turn keys off, use one key to start *and* stop recording, and change the save folder.
+
+Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **Show in folder** or **Delete** (removes it from Soundpad and deletes the file).
+
+## Updating
+
+Updates are tiny `.sprupdate` files (≈10 KB) attached to each [release](../../releases). To install one, either:
+- drag the `.sprupdate` file onto `Soundpad Recorder.exe`, or
+- click **Update…** in the app and pick the file.
+
+The current version is shown in the window title. You only need the full zip again if a release says so.
+
+## Troubleshooting
+
+- **Hotkeys don't work while a game is focused** → right-click the exe → *Run as administrator*.
+- **"Nothing to save"** → nothing was playing on your PC in the last few seconds.
+- **"Soundpad: NOT running"** → open Soundpad from Steam (the app tries to start it for you).
+- It records whatever is your **Windows default output device**, and follows it if you switch.
+- Crash details are saved to `%APPDATA%\SoundpadRecorder\crash.log`.
+
+---
+
+## For developers
+
+**Files**
+
+| File | What it is |
+| --- | --- |
+| `soundpad_recorder.py` | The whole app (UI, replay buffer, Soundpad pipe client, hotkeys). |
+| `launcher.py` | What gets built into the exe. Installs `.sprupdate` files and runs the newest app code. |
+| `make_update.py` | Packs `soundpad_recorder.py` into a `.sprupdate` file. |
+| `icon.ico` | App icon. |
+
+**Run from source**
+
+```powershell
+pip install pyaudiowpatch keyboard numpy
+python soundpad_recorder.py
+```
+
+**Build the exe**
+
+```powershell
+pip install pyinstaller
+python -m PyInstaller --noconfirm --onefile --windowed --name "Soundpad Recorder" --icon icon.ico --add-data "icon.ico;." launcher.py
+```
+
+**Ship an update**
+
+1. Edit `soundpad_recorder.py` and bump `VERSION`.
+2. `python make_update.py` → `updates\Soundpad Recorder Update vX.Y.sprupdate`
+3. Attach it to a new GitHub release.
+
+Only changes to `soundpad_recorder.py` can ship as an update. Adding a new third-party library needs a rebuilt exe.
+
+**How it talks to Soundpad:** through Soundpad's remote-control named pipe `\\.\pipe\sp_remote_control` (`GetSoundlist()`, `DoAddSound("…")`, `DoPlaySound(i, speakers, mic)`, `DoStopSound()`, …). Audio is captured with WASAPI loopback via [PyAudioWPatch](https://github.com/s0d3s/PyAudioWPatch).
+
+*Not affiliated with Soundpad or Leppsoft.*

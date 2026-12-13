@@ -1,0 +1,11 @@
+# build output (shipped as GitHub Release assets instead)
+dist/
+build/
+updates/
+*.zip
+*.spec
+
+# local settings / caches
+recorder_state.json
+__pycache__/
+*.pyc
