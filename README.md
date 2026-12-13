@@ -35,6 +35,9 @@ All keys can be rebound in **Settings** — click a key's button and press the c
 
 Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **Show in folder** or **Delete** (removes it from Soundpad and deletes the file). **Shift+click / Ctrl+click** (or **Ctrl+A**) to select several clips and delete them all at once.
 
+**Sort** by clicking a column header (★, *Recorded clip*, *Hotkey*); click again to flip ▲/▼.
+**Favorites:** click a clip's ☆ to make it ★. Favorites can't be deleted until you unfavorite them.
+
 ## Desktop shortcut
 
 First move `Soundpad Recorder.exe` somewhere permanent (e.g. `Documents\Soundpad Recorder\`) — not inside the zip or Downloads. Then either:

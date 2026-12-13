@@ -29,7 +29,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.5"        # bump this before running make_update.py
+VERSION = "1.6"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -562,14 +562,25 @@ class App:
         ttk.Button(keys, text="Settings", command=self.change_keys).pack(side="right", padx=4)
         self.update_keys_label()
 
-        cols = ("title", "hotkey")
+        cols = ("fav", "title", "hotkey")
         list_fr = ttk.Frame(self.root)
         list_fr.pack(fill="both", expand=True, padx=8, pady=8)
         self.tree = ttk.Treeview(list_fr, columns=cols, show="headings", height=10, selectmode="extended")
-        self.tree.heading("title", text="Recorded clip")
-        self.tree.heading("hotkey", text="Hotkey")
+        for col in cols:
+            self.tree.heading(col, command=lambda c=col: self.sort_by(c))
+        self.tree.column("fav", width=44, minwidth=44, stretch=False, anchor="center")
         self.tree.column("title", width=380)
         self.tree.column("hotkey", width=140, anchor="center")
+        self.tree.tag_configure("fav", foreground=C["banner_fg"])
+        self.update_headings()
+
+        def star_click(e):   # clicking the ★ cell toggles favorite without changing the selection
+            if self.tree.identify_region(e.x, e.y) == "cell" and self.tree.identify_column(e.x) == "#1":
+                row = self.tree.identify_row(e.y)
+                if row:
+                    self.toggle_favorite([int(row)])
+                    return "break"
+        self.tree.bind("<Button-1>", star_click)
         sb = ttk.Scrollbar(list_fr, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -584,6 +595,7 @@ class App:
         self.menu.add_command(label="Set hotkey...", command=self.rebind_selected)
         self.menu.add_command(label="Clear hotkey", command=self.clear_selected)
         self.menu.add_command(label="Show in folder", command=self.reveal_selected)
+        self.menu.add_command(label="★ Favorite", command=lambda: self.toggle_favorite(self.selected_all()))
         self.menu.add_separator()
         self.menu.add_command(label="Delete", command=self.delete_selected)
 
@@ -618,14 +630,72 @@ class App:
         single = "normal" if n <= 1 else "disabled"
         self.play_btn.config(state=single)
         self.hk_btn.config(state=single)
-        self.del_btn.config(text=f"Delete {n}" if n > 1 else "Delete")
-        # menu positions: 0 Play, 1 Set hotkey, 2 Clear hotkey, 3 Show in folder, 4 ---, 5 Delete
+        sel = [self.st["clips"][i] for i in self.selected_all()]
+        favs = sum(1 for c in sel if c.get("fav"))
+        deletable = n - favs
+        self.del_btn.config(text=f"Delete {deletable}" if n > 1 else "Delete",
+                            state="normal" if deletable or not n else "disabled")
+        # menu positions: 0 Play, 1 Set hotkey, 2 Clear hotkey, 3 Show in folder, 4 Favorite, 5 ---, 6 Delete
         self.menu.entryconfig(0, state=single)
         self.menu.entryconfig(1, state=single)
         self.menu.entryconfig(2, label=f"Clear {n} hotkeys" if n > 1 else "Clear hotkey")
-        self.menu.entryconfig(5, label=f"Delete {n} clips" if n > 1 else "Delete")
-        self.sel_lbl.config(text=f"{n} selected" if n > 1 else
-                            "Tip: Shift/Ctrl+click to select several, then Delete")
+        all_fav = n and favs == n
+        self.menu.entryconfig(4, label=("☆ Unfavorite" if all_fav else "★ Favorite")
+                              + (f" {n} clips" if n > 1 else ""))
+        if deletable:
+            self.menu.entryconfig(6, state="normal",
+                                  label=f"Delete {deletable} clips" if deletable > 1 else "Delete")
+        else:
+            self.menu.entryconfig(6, state="disabled", label="Delete (favorites are protected)")
+        if n > 1:
+            txt = f"{n} selected" + (f" - {favs} favorite{'s' if favs > 1 else ''} won't be deleted" if favs else "")
+        elif favs:
+            txt = "★ Favorite - unfavorite it to delete"
+        else:
+            txt = "Tip: Shift/Ctrl+click to select several · click ☆ to favorite · click headers to sort"
+        self.sel_lbl.config(text=txt)
+
+    # --------------------------------------------------------- favorites
+    def toggle_favorite(self, idx):
+        if not idx:
+            return
+        clips = [self.st["clips"][i] for i in idx]
+        make_fav = not all(c.get("fav") for c in clips)   # mixed/none -> favorite all; all fav -> unfavorite
+        for c in clips:
+            c["fav"] = make_fav
+        save_state(self.st)
+        self.refresh_list(keep_selection=True)
+        self.update_selection_ui()
+
+    # ------------------------------------------------------------ sorting
+    SORT_LABELS = {"fav": "★", "title": "Recorded clip", "hotkey": "Hotkey"}
+
+    def sort_by(self, col):
+        if self.st.get("sort_col") == col:
+            self.st["sort_desc"] = not self.st.get("sort_desc", False)
+        else:
+            self.st["sort_col"] = col
+            self.st["sort_desc"] = False
+        save_state(self.st)
+        self.update_headings()
+        self.refresh_list(keep_selection=True)
+
+    def update_headings(self):
+        col, desc = self.st.get("sort_col"), self.st.get("sort_desc", False)
+        for c, label in self.SORT_LABELS.items():
+            arrow = (" ▼" if desc else " ▲") if c == col else ""
+            self.tree.heading(c, text=label + arrow)
+
+    def sort_key(self, col):
+        pool = {k: n for n, k in enumerate(self.st["hotkey_pool"])}
+        if col == "title":
+            return lambda c: c["title"].lower()
+        if col == "hotkey":
+            # in the order hotkeys are handed out (Ctrl+Alt+1, 2, ... 0, Q, W ...), custom keys after
+            return lambda c: (pool.get(c.get("hotkey"), len(pool)), c.get("hotkey") or "")
+        if col == "fav":   # ▲ = favorites first, ▼ = favorites last (names A-Z within each)
+            return lambda c: not c.get("fav")
+        return None
 
     def update_keys_label(self):
         s = self.st
@@ -636,13 +706,31 @@ class App:
                                   f"{rec}   Stop playback: {keyname(s['stop_all_key'])}")
         self.status.set("Ready")
 
-    def refresh_list(self):
+    def refresh_list(self, keep_selection=False):
+        """Rebuild the list. Row ids are indexes into st["clips"], whatever the sort order."""
+        keep = self.tree.selection() if keep_selection else ()
+        top = self.tree.yview()[0] if keep_selection else None
         self.tree.delete(*self.tree.get_children())
-        for i, c in enumerate(self.st["clips"]):
-            self.tree.insert("", "end", iid=str(i), values=(c["title"], c.get("hotkey") or "-"))
-        kids = self.tree.get_children()
-        if kids:
-            self.tree.see(kids[-1])
+        order = list(range(len(self.st["clips"])))
+        key = self.sort_key(self.st.get("sort_col"))
+        if key:
+            no_hotkey_last = self.st.get("sort_col") == "hotkey"
+            if self.st.get("sort_col") == "fav":    # stable sort: A-Z first, then group by favorite
+                order.sort(key=lambda i: self.st["clips"][i]["title"].lower())
+            order.sort(key=lambda i: key(self.st["clips"][i]), reverse=self.st.get("sort_desc", False))
+            if no_hotkey_last:   # clips without a hotkey always at the bottom
+                order.sort(key=lambda i: not self.st["clips"][i].get("hotkey"))
+        for i in order:
+            c = self.st["clips"][i]
+            self.tree.insert("", "end", iid=str(i), tags=("fav",) if c.get("fav") else (),
+                             values=("★" if c.get("fav") else "☆", c["title"], c.get("hotkey") or "-"))
+        if keep:
+            still = [k for k in keep if self.tree.exists(k)]
+            if still:
+                self.tree.selection_set(still)
+            self.tree.yview_moveto(top)
+        elif self.st["clips"]:
+            self.tree.see(str(len(self.st["clips"]) - 1))   # newest clip
 
     def selected(self):
         sel = self.tree.selection()
@@ -875,9 +963,24 @@ class App:
             os.startfile(self.st["save_dir"])
 
     def delete_selected(self):
-        clips = [self.st["clips"][i] for i in self.selected_all()]
-        if not clips:
+        chosen = [self.st["clips"][i] for i in self.selected_all()]
+        if not chosen:
             return
+        protected = [c for c in chosen if c.get("fav")]
+        clips = [c for c in chosen if not c.get("fav")]
+        if not clips:
+            one = len(protected) == 1
+            messagebox.showinfo("Delete", ("This clip is a favorite (★), so it can't be deleted.\n\n"
+                                           "Unfavorite it first: click its ★ or right-click → Unfavorite."
+                                           if one else
+                                           "These clips are all favorites (★), so they can't be deleted.\n\n"
+                                           "Unfavorite them first: click their ★ or right-click → Unfavorite."))
+            return
+        if protected:
+            note = (f"\n\n({len(protected)} favorite{'s' if len(protected) > 1 else ''} in your selection "
+                    "will be kept.)")
+        else:
+            note = ""
         if len(clips) == 1:
             question = f"Delete \"{clips[0]['title']}\"?"
         else:
@@ -885,7 +988,7 @@ class App:
             more = f"\n  ...and {len(clips) - 8} more" if len(clips) > 8 else ""
             question = f"Delete these {len(clips)} clips?\n\n{names}{more}"
         if not messagebox.askyesno("Delete", question + "\n\nThey'll be removed from Soundpad "
-                                   "and the .wav files deleted."):
+                                   "and the .wav files deleted." + note):
             return
         # drop from our list right away; Soundpad + file cleanup in background
         for c in clips:
