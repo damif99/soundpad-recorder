@@ -29,7 +29,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.6"        # bump this before running make_update.py
+VERSION = "1.7"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -585,13 +585,14 @@ class App:
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
-        self.tree.bind("<Double-1>", lambda e: self.play_selected())
+        self.tree.bind("<Double-1>", self.on_double_click)
         self.tree.bind("<Delete>", lambda e: self.delete_selected())
         self.tree.bind("<Control-a>", lambda e: (self.tree.selection_set(self.tree.get_children()), "break")[1])
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_selection_ui())
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="Play", command=self.play_selected)
+        self.menu.add_command(label="✂ Edit clip...", command=self.edit_selected)
         self.menu.add_command(label="Set hotkey...", command=self.rebind_selected)
         self.menu.add_command(label="Clear hotkey", command=self.clear_selected)
         self.menu.add_command(label="Show in folder", command=self.reveal_selected)
@@ -625,6 +626,14 @@ class App:
         ttk.Button(btns, text="Open folder",
                    command=lambda: os.startfile(self.st["save_dir"])).pack(side="right")
 
+    def on_double_click(self, e):
+        """Only a double-click on a clip's name or hotkey plays it (not headers, empty space or ★)."""
+        row = self.tree.identify_row(e.y)
+        if self.tree.identify_region(e.x, e.y) == "cell" and row and self.tree.identify_column(e.x) != "#1":
+            self.tree.selection_set(row)
+            self.play_selected()
+        return "break"
+
     def update_selection_ui(self):
         n = len(self.tree.selection())
         single = "normal" if n <= 1 else "disabled"
@@ -635,18 +644,20 @@ class App:
         deletable = n - favs
         self.del_btn.config(text=f"Delete {deletable}" if n > 1 else "Delete",
                             state="normal" if deletable or not n else "disabled")
-        # menu positions: 0 Play, 1 Set hotkey, 2 Clear hotkey, 3 Show in folder, 4 Favorite, 5 ---, 6 Delete
+        # menu positions: 0 Play, 1 Edit, 2 Set hotkey, 3 Clear hotkey, 4 Show in folder, 5 Favorite,
+        #                 6 ---, 7 Delete
         self.menu.entryconfig(0, state=single)
         self.menu.entryconfig(1, state=single)
-        self.menu.entryconfig(2, label=f"Clear {n} hotkeys" if n > 1 else "Clear hotkey")
+        self.menu.entryconfig(2, state=single)
+        self.menu.entryconfig(3, label=f"Clear {n} hotkeys" if n > 1 else "Clear hotkey")
         all_fav = n and favs == n
-        self.menu.entryconfig(4, label=("☆ Unfavorite" if all_fav else "★ Favorite")
+        self.menu.entryconfig(5, label=("☆ Unfavorite" if all_fav else "★ Favorite")
                               + (f" {n} clips" if n > 1 else ""))
         if deletable:
-            self.menu.entryconfig(6, state="normal",
+            self.menu.entryconfig(7, state="normal",
                                   label=f"Delete {deletable} clips" if deletable > 1 else "Delete")
         else:
-            self.menu.entryconfig(6, state="disabled", label="Delete (favorites are protected)")
+            self.menu.entryconfig(7, state="disabled", label="Delete (favorites are protected)")
         if n > 1:
             txt = f"{n} selected" + (f" - {favs} favorite{'s' if favs > 1 else ''} won't be deleted" if favs else "")
         elif favs:
@@ -878,14 +889,16 @@ class App:
         title = f"{prefix} {stamp}"
         path = os.path.join(self.st["save_dir"], title + ".wav")
         buf.write_wav(audio, path)
+        self.register_new_clip(path, title, len(audio) / buf.rate)
 
+    def register_new_clip(self, path, title, secs):
+        """Add a saved .wav to the list + Soundpad and give it the next free hotkey.
+        Safe to call from any thread."""
         hotkey = self.next_free_hotkey()
         self.st["clips"].append({"path": path, "title": title, "hotkey": hotkey})
         save_state(self.st)
         self.ui_q.put(("hotkeys",))
         self.ui_q.put(("refresh",))
-
-        secs = len(audio) / buf.rate
         try:
             self.sp.add(path)
             self.set_status(f"Saved {secs:.1f}s → Soundpad  [{(hotkey or 'no hotkey').upper()}]", "green")
@@ -951,6 +964,19 @@ class App:
         self.register_hotkeys()
         self.refresh_list()
 
+    def edit_selected(self):
+        i = self.selected()
+        if i is None:
+            return
+        path = self.st["clips"][i]["path"]
+        if not os.path.exists(path):
+            messagebox.showerror("Edit clip", f"The file for this clip is missing:\n{path}")
+            return
+        try:
+            ClipEditor(self, i)
+        except Exception as e:
+            messagebox.showerror("Edit clip", f"Couldn't open this clip:\n{e}")
+
     def reveal_selected(self):
         i = self.selected()
         if i is None:
@@ -1011,6 +1037,11 @@ class App:
                         os.remove(c["path"])
                 except Exception:
                     file_errs.append(c["title"])
+                try:                          # trim backup, if the clip was edited
+                    if os.path.exists(original_backup_path(c["path"])):
+                        os.remove(original_backup_path(c["path"]))
+                except Exception:
+                    pass
             what = clips[0]["title"] if len(clips) == 1 else f"{len(clips)} clips"
             if file_errs:
                 self.set_status(f"Deleted {what}, but {len(file_errs)} file(s) couldn't be removed", "orange")
@@ -1389,6 +1420,403 @@ def main():
         raise SystemExit
     App().run()
 
+
+
+# ------------------------------------------------------------------ clip editor
+ORIG_DIR = os.path.join(DATA_DIR, "originals")
+
+
+def original_backup_path(path):
+    """Where the untrimmed original of a clip is kept (so a trim can be undone)."""
+    import hashlib
+    h = hashlib.sha1(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()[:10]
+    return os.path.join(ORIG_DIR, f"{os.path.splitext(os.path.basename(path))[0]} [{h}].wav")
+
+
+def read_wav16(path):
+    with wave.open(path, "rb") as w:
+        if w.getsampwidth() != 2:
+            raise ValueError("Only 16-bit WAV clips can be edited.")
+        ch, rate, n = w.getnchannels(), w.getframerate(), w.getnframes()
+        audio = np.frombuffer(w.readframes(n), dtype=np.int16).reshape(-1, ch)
+    return audio, rate
+
+
+def write_wav16(path, audio, rate):
+    tmp = path + ".tmp"
+    with wave.open(tmp, "wb") as w:
+        w.setnchannels(audio.shape[1])
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(np.ascontiguousarray(audio, dtype=np.int16).tobytes())
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        os.remove(tmp)
+        raise PermissionError("The file is in use (is Soundpad playing it?). "
+                              "Stop playback with your stop key and try again.")
+
+
+def fmt_time(sec):
+    sec = max(0.0, sec)
+    return f"{int(sec // 60)}:{sec % 60:05.2f}"
+
+
+class EditorPlayer:
+    """Plays part of a clip to the default speakers on its own thread (never through Soundpad).
+    Keeps one output stream open so scrubbing can fire short snippets quickly."""
+
+    CHUNK = 512
+
+    def __init__(self, audio, rate):
+        self.audio, self.rate = audio, rate
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.req = None
+        self.pos = None          # frame being played, None when idle
+        self.playing = False
+        self.alive = True
+        self.error = None
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def play(self, start, end):
+        with self.lock:
+            self.req = (int(start), int(end))
+        self.wake.set()
+
+    def stop(self):
+        with self.lock:
+            self.req = ("stop",)
+        self.wake.set()
+
+    def close(self):
+        self.alive = False
+        self.stop()
+
+    def set_audio(self, audio):
+        self.stop()
+        self.audio = audio
+
+    def _run(self):
+        ctypes.windll.ole32.CoInitializeEx(None, 0)
+        pa = pyaudio.PyAudio()
+        stream = None
+        try:
+            dev = pa.get_default_output_device_info()
+            out_ch = max(1, min(2, int(dev.get("maxOutputChannels") or 2)))
+            stream = pa.open(format=pyaudio.paInt16, channels=out_ch, rate=self.rate, output=True,
+                             frames_per_buffer=self.CHUNK)
+            i = end = 0
+            while self.alive:
+                with self.lock:
+                    req, self.req = self.req, None
+                if req:
+                    if req[0] == "stop":
+                        self.playing, self.pos = False, None
+                    else:
+                        i, end = req
+                        self.playing = True
+                if self.playing and i < end:
+                    j = min(end, i + self.CHUNK)
+                    block = self.audio[i:j]
+                    if block.shape[1] != out_ch:     # mono <-> stereo
+                        mono = block.mean(axis=1, keepdims=True)
+                        block = np.repeat(mono, out_ch, axis=1)
+                    stream.write(np.ascontiguousarray(block, dtype=np.int16).tobytes())
+                    i = j
+                    self.pos = i
+                    if i >= end:
+                        self.playing, self.pos = False, None
+                else:
+                    self.wake.wait(0.05)
+                    self.wake.clear()
+        except Exception as e:
+            self.error = str(e)
+        finally:
+            try:
+                if stream:
+                    stream.stop_stream()
+                    stream.close()
+            finally:
+                pa.terminate()
+
+
+class ClipEditor:
+    W, H = 760, 170
+    GRAB = 8                      # px tolerance for grabbing a trim handle
+
+    def __init__(self, app, idx):
+        self.app = app
+        self.clip = app.st["clips"][idx]
+        self.path = self.clip["path"]
+        self.audio, self.rate = read_wav16(self.path)
+        self.player = EditorPlayer(self.audio, self.rate)
+        self.drag = None
+        self.was_playing = False
+        self.last_snip = 0.0
+        self.reset_marks()
+
+        self.win = win = tk.Toplevel(app.root)
+        win.withdraw()
+        win.title(f"Edit clip - {self.clip['title']}")
+        win.resizable(False, False)
+        win.transient(app.root)
+
+        ttk.Label(win, text=self.clip["title"], font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=12, pady=(10, 2))
+        ttk.Label(win, foreground=C["muted"],
+                  text="Drag the red handles to trim  ·  click / drag the waveform to scrub  ·  "
+                       "Space = play / stop  ·  [ and ] = set start / end at the cursor").pack(anchor="w", padx=12)
+
+        self.cv = tk.Canvas(win, width=self.W, height=self.H, bg=C["panel"], highlightthickness=1,
+                            highlightbackground=C["border"], cursor="hand2")
+        self.cv.pack(padx=12, pady=8)
+        self.compute_peaks()
+
+        self.times = ttk.Label(win, font=("Consolas", 10))
+        self.times.pack(anchor="w", padx=12)
+
+        row1 = ttk.Frame(win)
+        row1.pack(fill="x", padx=12, pady=(8, 4))
+        for text, cmd in [("▶ Play trimmed", self.play_selection), ("▶ From cursor", self.play_from_cursor),
+                          ("■ Stop", self.stop), ("[ Start at cursor", self.start_at_cursor),
+                          ("] End at cursor", self.end_at_cursor), ("Reset", self.reset_trim)]:
+            ttk.Button(row1, text=text, command=cmd, takefocus=0).pack(side="left", padx=(0, 4))
+
+        row2 = ttk.Frame(win)
+        row2.pack(fill="x", padx=12, pady=(4, 12))
+        self.restore_btn = ttk.Button(row2, text="↺ Restore original", command=self.restore, takefocus=0)
+        self.restore_btn.pack(side="left")
+        ttk.Button(row2, text="Close", command=self.close, takefocus=0).pack(side="right")
+        ttk.Button(row2, text="Save as new clip", command=self.save_as_new, takefocus=0).pack(side="right", padx=4)
+        ttk.Button(row2, text="Save trim", style="Accent.TButton", command=self.save_trim,
+                   takefocus=0).pack(side="right")
+
+        self.cv.bind("<Button-1>", self.on_press)
+        self.cv.bind("<B1-Motion>", self.on_drag)
+        self.cv.bind("<ButtonRelease-1>", self.on_release)
+        self.cv.bind("<Motion>", self.on_hover)
+        for w in (win, self.cv):
+            w.bind("<space>", lambda e: (self.toggle_play(), "break")[1])
+            w.bind("<bracketleft>", lambda e: self.start_at_cursor())
+            w.bind("<bracketright>", lambda e: self.end_at_cursor())
+            w.bind("<Escape>", lambda e: self.close())
+        win.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.update_restore_btn()
+        self.redraw()
+        dark_titlebar(win)
+        win.deiconify()
+        self.cv.focus_set()
+        self.tick()
+
+    # ------------------------------------------------------------ model
+    @property
+    def n(self):
+        return len(self.audio)
+
+    def reset_marks(self):
+        self.start, self.end, self.cursor = 0, len(self.audio), 0
+
+    def compute_peaks(self):
+        mono = self.audio.astype(np.float32).mean(axis=1) if self.audio.shape[1] > 1 else self.audio[:, 0].astype(np.float32)
+        if len(mono) == 0:
+            mono = np.zeros(1, dtype=np.float32)
+        parts = np.array_split(mono, self.W)
+        self.peaks = [(float(p.min()) if len(p) else 0.0, float(p.max()) if len(p) else 0.0) for p in parts]
+        top = max(1.0, max(max(abs(a), abs(b)) for a, b in self.peaks))
+        self.scale = (self.H / 2 - 6) / top
+
+    def x_of(self, frame):
+        return frame / max(1, self.n) * self.W
+
+    def frame_of(self, x):
+        return int(max(0, min(self.W, x)) / self.W * self.n)
+
+    # ------------------------------------------------------------- drawing
+    def redraw(self):
+        cv, mid = self.cv, self.H / 2
+        cv.delete("all")
+        xs, xe = self.x_of(self.start), self.x_of(self.end)
+        cv.create_rectangle(0, 0, xs, self.H, fill="#121316", width=0)          # cut regions darker
+        cv.create_rectangle(xe, 0, self.W, self.H, fill="#121316", width=0)
+        cv.create_line(0, mid, self.W, mid, fill=C["border"])
+        for x, (lo, hi) in enumerate(self.peaks):
+            inside = xs <= x <= xe
+            cv.create_line(x, mid - hi * self.scale, x, mid - lo * self.scale + 1,
+                           fill=C["accent"] if inside else "#4a4c54")
+        for x in (xs, xe):                                                       # trim handles
+            cv.create_line(x, 0, x, self.H, fill=C["accent_hi"], width=2)
+            cv.create_rectangle(x - 6, 0, x + 6, 12, fill=C["accent_hi"], width=0)
+        self.head = cv.create_line(0, 0, 0, self.H, fill="#ffffff", width=2)
+        self.move_head()
+        self.update_times()
+
+    def move_head(self):
+        f = self.player.pos if self.player.pos is not None else self.cursor
+        x = self.x_of(f)
+        self.cv.coords(self.head, x, 0, x, self.H)
+
+    def update_times(self):
+        r = self.rate
+        self.times.config(text=f"Start {fmt_time(self.start / r)}   End {fmt_time(self.end / r)}   "
+                               f"Length {fmt_time((self.end - self.start) / r)}   "
+                               f"Cursor {fmt_time(self.cursor / r)}   (full clip {fmt_time(self.n / r)})")
+
+    def tick(self):
+        if not self.win.winfo_exists():
+            return
+        self.move_head()
+        if self.player.error:
+            err, self.player.error = self.player.error, None
+            messagebox.showerror("Edit clip", f"Couldn't play audio:\n{err}", parent=self.win)
+        self.win.after(30, self.tick)
+
+    # -------------------------------------------------------------- mouse
+    def on_hover(self, e):
+        near = min(abs(e.x - self.x_of(self.start)), abs(e.x - self.x_of(self.end))) <= self.GRAB
+        self.cv.config(cursor="sb_h_double_arrow" if near else "hand2")
+
+    def on_press(self, e):
+        self.cv.focus_set()
+        xs, xe = self.x_of(self.start), self.x_of(self.end)
+        if abs(e.x - xs) <= self.GRAB and abs(e.x - xs) <= abs(e.x - xe):
+            self.drag = "start"
+        elif abs(e.x - xe) <= self.GRAB:
+            self.drag = "end"
+        else:
+            self.drag = "cursor"
+            self.was_playing = self.player.playing
+            self.cursor = self.frame_of(e.x)
+            self.snippet()
+        self.on_drag(e)
+
+    def on_drag(self, e):
+        f = self.frame_of(e.x)
+        min_len = int(self.rate * 0.05)
+        if self.drag == "start":
+            self.start = min(f, self.end - min_len)
+            self.cursor = self.start
+        elif self.drag == "end":
+            self.end = max(f, self.start + min_len)
+            self.cursor = max(self.start, self.end - int(self.rate * 0.5))
+        elif self.drag == "cursor":
+            self.cursor = f
+            self.snippet()
+        self.redraw()
+
+    def on_release(self, e):
+        if self.drag == "cursor":
+            if self.was_playing:
+                self.player.play(self.cursor, self.end if self.cursor < self.end else self.n)
+            else:
+                self.player.stop()
+        self.drag = None
+
+    def snippet(self):
+        """Scrub preview: a short burst of audio at the cursor."""
+        now = time.monotonic()
+        if now - self.last_snip > 0.05:
+            self.last_snip = now
+            self.player.play(self.cursor, min(self.n, self.cursor + int(self.rate * 0.09)))
+
+    # ------------------------------------------------------------ buttons
+    def play_selection(self):
+        self.cursor = self.start
+        self.player.play(self.start, self.end)
+
+    def play_from_cursor(self):
+        self.player.play(self.cursor, self.end if self.cursor < self.end else self.n)
+
+    def stop(self):
+        self.player.stop()
+
+    def toggle_play(self):
+        if self.player.playing:
+            self.stop()
+        else:
+            self.play_from_cursor()
+
+    def start_at_cursor(self):
+        if self.cursor < self.end - int(self.rate * 0.05):
+            self.start = self.cursor
+            self.redraw()
+
+    def end_at_cursor(self):
+        if self.cursor > self.start + int(self.rate * 0.05):
+            self.end = self.cursor
+            self.redraw()
+
+    def reset_trim(self):
+        self.start, self.end = 0, self.n
+        self.redraw()
+
+    def update_restore_btn(self):
+        self.restore_btn.config(state="normal" if os.path.exists(original_backup_path(self.path)) else "disabled")
+
+    def reload(self, audio):
+        self.audio = audio
+        self.player.set_audio(audio)
+        self.reset_marks()
+        self.compute_peaks()
+        self.update_restore_btn()
+        self.redraw()
+
+    def save_trim(self):
+        if self.start == 0 and self.end == self.n:
+            messagebox.showinfo("Edit clip", "Nothing to trim yet - drag the red handles first.", parent=self.win)
+            return
+        self.player.stop()
+        trimmed = self.audio[self.start:self.end].copy()
+        try:
+            backup = original_backup_path(self.path)
+            if not os.path.exists(backup):           # keep the very first original only
+                os.makedirs(ORIG_DIR, exist_ok=True)
+                import shutil
+                shutil.copy2(self.path, backup)
+            write_wav16(self.path, trimmed, self.rate)
+        except Exception as e:
+            messagebox.showerror("Edit clip", f"Couldn't save:\n{e}", parent=self.win)
+            return
+        self.reload(trimmed)
+        self.app.set_status(f"Trimmed {self.clip['title']} to {fmt_time(len(trimmed) / self.rate)}", "green")
+
+    def save_as_new(self):
+        self.player.stop()
+        part = self.audio[self.start:self.end].copy()
+        base = f"{self.clip['title']} (edit)"
+        title, n = base, 2
+        while os.path.exists(os.path.join(self.app.st["save_dir"], title + ".wav")):
+            title, n = f"{base} {n}", n + 1
+        path = os.path.join(self.app.st["save_dir"], title + ".wav")
+        try:
+            write_wav16(path, part, self.rate)
+        except Exception as e:
+            messagebox.showerror("Edit clip", f"Couldn't save:\n{e}", parent=self.win)
+            return
+        self.app.register_new_clip(path, title, len(part) / self.rate)
+        self.close()
+
+    def restore(self):
+        backup = original_backup_path(self.path)
+        if not os.path.exists(backup):
+            return
+        if not messagebox.askyesno("Edit clip", "Put back the original, untrimmed clip?", parent=self.win):
+            return
+        self.player.stop()
+        try:
+            audio, _ = read_wav16(backup)
+            write_wav16(self.path, audio, self.rate)
+            os.remove(backup)
+        except Exception as e:
+            messagebox.showerror("Edit clip", f"Couldn't restore:\n{e}", parent=self.win)
+            return
+        self.reload(audio)
+        self.app.set_status(f"Restored original {self.clip['title']}", "green")
+
+    def close(self):
+        self.player.close()
+        if self.win.winfo_exists():
+            self.win.destroy()
 
 
 # ---- embedded app icon (generated from logo; used for window + taskbar) ----

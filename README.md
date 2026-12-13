@@ -38,6 +38,8 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 **Sort** by clicking a column header (★, *Recorded clip*, *Hotkey*); click again to flip ▲/▼.
 **Favorites:** click a clip's ☆ to make it ★. Favorites can't be deleted until you unfavorite them.
 
+**Edit / trim a clip:** right-click it → **✂ Edit clip…**. Drag the red handles to trim, click or drag the waveform to scrub, Space to play/stop. *Save trim* overwrites the clip (its hotkey keeps working; the original is backed up and **↺ Restore original** puts it back). *Save as new clip* keeps the original and adds the trimmed part as a new clip with its own hotkey. Editor playback goes to your speakers only, not your mic.
+
 ## Desktop shortcut
 
 First move `Soundpad Recorder.exe` somewhere permanent (e.g. `Documents\Soundpad Recorder\`) — not inside the zip or Downloads. Then either:
