@@ -33,9 +33,13 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 
 ## Updating
 
-Updates are tiny `.sprupdate` files (≈10 KB) attached to each [release](../../releases). To install one, either:
+**Automatic (v1.4 and later):** when the app starts it checks this page for a newer release. If there is one, a yellow bar appears — click **Install now** and the app downloads the update (≈10 KB) and restarts. You can also use **Update ▾ → Check for updates online**, or turn the startup check off in **Settings**.
+
+**By hand:** updates are tiny `.sprupdate` files attached to each [release](../../releases). Either:
 - drag the `.sprupdate` file onto `Soundpad Recorder.exe`, or
-- click **Update…** in the app and pick the file.
+- click **Update ▾ → Install from file…** and pick it.
+
+> Coming from v1.2 or v1.3? Install the v1.4 update by hand once — after that, updates are automatic.
 
 The current version is shown in the window title. You only need the full zip again if a release says so.
 

@@ -29,7 +29,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.3"        # bump this before running make_update.py
+VERSION = "1.4"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -57,6 +57,7 @@ DEFAULTS = {
     "stop_all_key": "f8",            # stops whatever Soundpad is playing
     "save_dir": os.path.join(documents_dir(), "Soundpad Recordings"),
     "seen_help": False,
+    "auto_update_check": True,       # look for a newer GitHub release at startup
     "trim_silence": True,
     "play_on_mic": True,             # send to Soundpad's mic output (others hear it)
     "play_on_speakers": True,        # also hear it yourself
@@ -323,6 +324,72 @@ class App:
             self.root.after(400, self.show_help)
         if os.environ.get("SPR_UPDATED"):
             self.set_status(f"Updated to v{VERSION} ✓", "green")
+        if self.st.get("auto_update_check", True):
+            self.root.after(3000, lambda: self.check_online(silent=True))
+
+    # ------------------------------------------------------- online updates
+    def check_online(self, silent=False):
+        def work():
+            try:
+                ver, url, page = fetch_latest_release()
+                if version_tuple(ver) > version_tuple(VERSION):
+                    self.ui_q.put(("update_avail", ver, url, page))
+                elif not silent:
+                    self.ui_q.put(("info", f"You're on the latest version (v{VERSION})."))
+            except Exception as e:
+                if not silent:
+                    self.ui_q.put(("error", f"Couldn't check for updates:\n{e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_update_banner(self, ver, url, page):
+        import webbrowser
+        b = self.banner
+        for w in b.winfo_children():
+            w.destroy()
+        if url:
+            tk.Label(b, text=f"⬆  Update v{ver} is available", bg="#fff4c2",
+                     font=("Segoe UI", 10, "bold")).pack(side="left", padx=(8, 12))
+            self.install_btn = ttk.Button(b, text="Install now",
+                                          command=lambda: self.install_online(ver, url))
+            self.install_btn.pack(side="left")
+        else:
+            tk.Label(b, text=f"⬆  v{ver} is available - this one needs a full download", bg="#fff4c2",
+                     font=("Segoe UI", 10, "bold")).pack(side="left", padx=(8, 12))
+            ttk.Button(b, text="Download", command=lambda: webbrowser.open(page)).pack(side="left")
+        ttk.Button(b, text="What's new", command=lambda: webbrowser.open(page)).pack(side="left", padx=4)
+        ttk.Button(b, text="Later", command=b.pack_forget).pack(side="right", padx=8)
+        b.pack(fill="x", padx=8, pady=(0, 4), before=self.mid)
+
+    def install_online(self, ver, url):
+        self.install_btn.config(state="disabled", text="Downloading...")
+
+        def work():
+            try:
+                installed = install_update_file(download_update(url))
+                self.ui_q.put(("update_installed", installed))
+            except Exception as e:
+                self.ui_q.put(("update_failed", str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def restart_into_update(self, ver):
+        """Returns True if the app is shutting down to restart."""
+        if not getattr(sys, "frozen", False):
+            messagebox.showinfo(APP_NAME, f"Installed v{ver}. (Dev mode: restart manually.)")
+            return False
+        messagebox.showinfo(APP_NAME, f"Update v{ver} installed. The app will now restart.")
+        import subprocess
+        self.quit()
+        subprocess.Popen([sys.executable, "--restart"], close_fds=True)
+        return True
+
+    def update_menu(self, button):
+        m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label="Check for updates online", command=lambda: self.check_online(silent=False))
+        m.add_command(label="Install from file...", command=self.install_update_dialog)
+        m.add_separator()
+        m.add_command(label="Open project page", command=lambda: __import__("webbrowser").open(
+            f"https://github.com/{GITHUB_REPO}"))
+        m.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
 
     def install_update_dialog(self):
         from tkinter import filedialog
@@ -336,13 +403,7 @@ class App:
         except Exception as e:
             messagebox.showerror(APP_NAME, f"That update couldn't be installed:\n{e}")
             return
-        if not getattr(sys, "frozen", False):
-            messagebox.showinfo(APP_NAME, f"Installed v{ver}. (Dev mode: restart manually.)")
-            return
-        messagebox.showinfo(APP_NAME, f"Update v{ver} installed. The app will now restart.")
-        import subprocess
-        self.quit()
-        subprocess.Popen([sys.executable, "--restart"], close_fds=True)
+        self.restart_into_update(ver)
 
     def ensure_soundpad(self):
         if self.sp.alive():
@@ -433,8 +494,10 @@ class App:
         self.status_lbl.pack(side="left")
         ttk.Label(top, textvariable=self.sp_status).pack(side="right")
 
+        self.banner = tk.Frame(self.root, bg="#fff4c2", pady=4)   # shown when an update exists
         mid = ttk.Frame(self.root, padding=(8, 0))
         mid.pack(fill="x")
+        self.mid = mid
         self.listen_lbl = tk.Label(mid, textvariable=self.listen, fg="green")
         self.listen_lbl.pack(side="left")
 
@@ -443,7 +506,9 @@ class App:
         self.keys_lbl = ttk.Label(keys)
         self.keys_lbl.pack(side="left")
         ttk.Button(keys, text="Help", command=self.show_help).pack(side="right")
-        ttk.Button(keys, text="Update...", command=self.install_update_dialog).pack(side="right", padx=4)
+        upd = ttk.Button(keys, text="Update ▾")
+        upd.config(command=lambda: self.update_menu(upd))
+        upd.pack(side="right", padx=4)
         ttk.Button(keys, text="Settings", command=self.change_keys).pack(side="right", padx=4)
         self.update_keys_label()
 
@@ -525,6 +590,17 @@ class App:
                     self.sp_status.set(msg[1])
                 elif kind == "error":
                     messagebox.showerror("Soundpad Recorder", msg[1])
+                elif kind == "info":
+                    messagebox.showinfo(APP_NAME, msg[1])
+                elif kind == "update_avail":
+                    self.show_update_banner(*msg[1:])
+                elif kind == "update_installed":
+                    self.banner.pack_forget()
+                    if self.restart_into_update(msg[1]):
+                        return                  # app is closing
+                elif kind == "update_failed":
+                    self.install_btn.config(state="normal", text="Install now")
+                    messagebox.showerror(APP_NAME, f"The update couldn't be installed:\n{msg[1]}")
         except queue.Empty:
             pass
         buf = self.buffer
@@ -888,6 +964,7 @@ class App:
                         c["hotkey"] = None
             self.st["save_dir"] = folder.get()
             os.makedirs(self.st["save_dir"], exist_ok=True)
+            self.st["auto_update_check"] = auto_upd.get()
             save_state(self.st)
             if self.buffer:
                 self.buffer.keep = self.keep_seconds()
@@ -895,8 +972,12 @@ class App:
             self.refresh_list()
             close()
 
+        auto_upd = tk.BooleanVar(value=self.st.get("auto_update_check", True))
+        ttk.Checkbutton(win, text="Check GitHub for updates when the app starts",
+                        variable=auto_upd).grid(row=3, column=0, padx=12, pady=(4, 0), sticky="w")
+
         bottom = ttk.Frame(win, padding=(10, 6, 10, 10))
-        bottom.grid(row=3, column=0, sticky="we")
+        bottom.grid(row=4, column=0, sticky="we")
         ttk.Button(bottom, text="Reset to defaults", command=reset).pack(side="left")
         ttk.Button(bottom, text="Cancel", command=close).pack(side="right")
         ttk.Button(bottom, text="Save", command=save).pack(side="right", padx=6)
@@ -927,6 +1008,45 @@ def version_tuple(v):
         return tuple(int(x) for x in str(v).split("."))
     except ValueError:
         return (0,)
+
+
+GITHUB_REPO = "damif99/soundpad-recorder"
+RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
+MAX_UPDATE_BYTES = 5 * 1024 * 1024
+
+
+def fetch_latest_release():
+    """Ask GitHub for the newest release.
+    Returns (version, sprupdate_download_url_or_None, release_page_url)."""
+    import urllib.request
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+        headers={"User-Agent": "SoundpadRecorder-updater", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.load(r)
+    ver = str(data.get("tag_name", "")).lstrip("vV")
+    asset = next((a for a in data.get("assets", [])
+                  if a.get("name", "").lower().endswith(".sprupdate")), None)
+    return ver, (asset["browser_download_url"] if asset else None), data.get("html_url", RELEASES_PAGE)
+
+
+def download_update(url):
+    """Download a .sprupdate from GitHub into DATA_DIR and return its path."""
+    import urllib.parse
+    import urllib.request
+    host = urllib.parse.urlparse(url).hostname or ""
+    if not (host == "github.com" or host.endswith(".githubusercontent.com")):
+        raise ValueError(f"Refusing to download an update from {host}")
+    req = urllib.request.Request(url, headers={"User-Agent": "SoundpadRecorder-updater"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = r.read(MAX_UPDATE_BYTES + 1)
+    if len(data) > MAX_UPDATE_BYTES:
+        raise ValueError("Update file is unexpectedly large")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    path = os.path.join(DATA_DIR, "downloaded.sprupdate")
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
 
 
 def install_update_file(path):
