@@ -1,3 +1,5 @@
+<p align="center"><img src="logo.png" width="128" alt="Soundpad Recorder logo"></p>
+
 # Soundpad Recorder
 
 **Instant replay for your soundboard.** Clip the last few seconds of whatever your PC is playing and it lands straight in [Soundpad](https://store.steampowered.com/app/629520/Soundpad/) with its own hotkey — ready to play through your mic in Discord or games.
@@ -29,7 +31,15 @@ Every saved clip is:
 
 All keys can be rebound in **Settings** — click a key's button and press the combo you want. You can also set clip lengths, turn keys off, use one key to start *and* stop recording, and change the save folder.
 
-Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **Show in folder** or **Delete** (removes it from Soundpad and deletes the file).
+Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **Show in folder** or **Delete** (removes it from Soundpad and deletes the file). **Shift+click / Ctrl+click** (or **Ctrl+A**) to select several clips and delete them all at once.
+
+## Desktop shortcut
+
+First move `Soundpad Recorder.exe` somewhere permanent (e.g. `Documents\Soundpad Recorder\`) — not inside the zip or Downloads. Then either:
+- in the app: **More ▾ → Create desktop shortcut**, or
+- right-click `Soundpad Recorder.exe` → **Show more options** → **Send to** → **Desktop (create shortcut)**.
+
+Tip: right-click the running app's taskbar icon → **Pin to taskbar** for one-click access.
 
 ## Updating
 
@@ -62,7 +72,7 @@ The current version is shown in the window title. You only need the full zip aga
 | `soundpad_recorder.py` | The whole app (UI, replay buffer, Soundpad pipe client, hotkeys). |
 | `launcher.py` | What gets built into the exe. Installs `.sprupdate` files and runs the newest app code. |
 | `make_update.py` | Packs `soundpad_recorder.py` into a `.sprupdate` file. |
-| `icon.ico` | App icon. |
+| `icon.ico` / `logo.png` | App icon (exe) and logo. The window icon is embedded in `soundpad_recorder.py` so updates can change it. |
 
 **Run from source**
 

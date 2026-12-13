@@ -29,7 +29,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.4"        # bump this before running make_update.py
+VERSION = "1.5"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -297,17 +297,22 @@ class App:
         self.hotkey_handles = []
         self.buffer = None
 
+        try:  # own taskbar identity, so Windows shows our icon rather than Python's
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SoundpadRecorder.App")
+        except Exception:
+            pass
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME}  v{VERSION}")
-        ico = os.path.join(getattr(sys, "_MEIPASS", SCRIPT_DIR), "icon.ico")
-        if os.path.exists(ico):
-            try:
-                self.root.iconbitmap(ico)
-            except Exception:
-                pass
-        self.root.geometry("780x440")
-        self.root.minsize(560, 300)
+        apply_dark_theme(self.root)
+        try:  # icon embedded in this file, so updates can change it too
+            self._icons = [tk.PhotoImage(data=ICON_PNG_64), tk.PhotoImage(data=ICON_PNG_32)]
+            self.root.iconphoto(True, *self._icons)
+        except Exception:
+            pass
+        self.root.geometry("800x460")
+        self.root.minsize(580, 300)
         self.build_ui()
+        dark_titlebar(self.root)
 
         # All WASAPI work happens on one thread that has COM initialised,
         # otherwise PortAudio fails with "-9999 Unanticipated host error".
@@ -347,13 +352,13 @@ class App:
         for w in b.winfo_children():
             w.destroy()
         if url:
-            tk.Label(b, text=f"⬆  Update v{ver} is available", bg="#fff4c2",
+            tk.Label(b, text=f"⬆  Update v{ver} is available", bg=C["banner_bg"], fg=C["banner_fg"],
                      font=("Segoe UI", 10, "bold")).pack(side="left", padx=(8, 12))
-            self.install_btn = ttk.Button(b, text="Install now",
+            self.install_btn = ttk.Button(b, text="Install now", style="Accent.TButton",
                                           command=lambda: self.install_online(ver, url))
             self.install_btn.pack(side="left")
         else:
-            tk.Label(b, text=f"⬆  v{ver} is available - this one needs a full download", bg="#fff4c2",
+            tk.Label(b, text=f"⬆  v{ver} is available - this one needs a full download", bg=C["banner_bg"], fg=C["banner_fg"],
                      font=("Segoe UI", 10, "bold")).pack(side="left", padx=(8, 12))
             ttk.Button(b, text="Download", command=lambda: webbrowser.open(page)).pack(side="left")
         ttk.Button(b, text="What's new", command=lambda: webbrowser.open(page)).pack(side="left", padx=4)
@@ -382,14 +387,41 @@ class App:
         subprocess.Popen([sys.executable, "--restart"], close_fds=True)
         return True
 
-    def update_menu(self, button):
+    def more_menu(self, button):
         m = tk.Menu(self.root, tearoff=0)
         m.add_command(label="Check for updates online", command=lambda: self.check_online(silent=False))
-        m.add_command(label="Install from file...", command=self.install_update_dialog)
+        m.add_command(label="Install update from file...", command=self.install_update_dialog)
         m.add_separator()
+        m.add_command(label="Create desktop shortcut", command=self.create_desktop_shortcut)
         m.add_command(label="Open project page", command=lambda: __import__("webbrowser").open(
             f"https://github.com/{GITHUB_REPO}"))
         m.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def create_desktop_shortcut(self):
+        if not getattr(sys, "frozen", False):
+            messagebox.showinfo(APP_NAME, "Desktop shortcuts are made from the .exe version of the app.")
+            return
+        exe = sys.executable
+        low = exe.lower()
+        if "\\temp\\" in low or "\\appdata\\local\\temp" in low or ".zip" in low:
+            messagebox.showwarning(APP_NAME, "The app is running from inside the zip / a temporary folder.\n\n"
+                                   "Unzip it first and move \"Soundpad Recorder.exe\" somewhere permanent "
+                                   "(e.g. Documents), run it from there, then make the shortcut.")
+            return
+        lnk = os.path.join(desktop_dir(), f"{APP_NAME}.lnk")
+        import subprocess
+        env = dict(os.environ, SPR_LNK=lnk, SPR_TARGET=exe, SPR_DIR=os.path.dirname(exe))
+        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:SPR_LNK);"
+              "$s.TargetPath=$env:SPR_TARGET;$s.WorkingDirectory=$env:SPR_DIR;"
+              "$s.IconLocation=$env:SPR_TARGET+',0';$s.Description='Soundpad Recorder';$s.Save()")
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], env=env,
+                           capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        if r.returncode == 0 and os.path.exists(lnk):
+            messagebox.showinfo(APP_NAME, f"Shortcut added to your desktop:\n{lnk}")
+        else:
+            messagebox.showerror(APP_NAME, "Couldn't create the shortcut.\n\n"
+                                 "Do it by hand: right-click \"Soundpad Recorder.exe\" → Show more options → "
+                                 f"Send to → Desktop (create shortcut).\n\n{r.stderr.strip()[:300]}")
 
     def install_update_dialog(self):
         from tkinter import filedialog
@@ -431,7 +463,9 @@ class App:
             f"  {keyname(s['clip_b_key'])}  =  save the last {s['clip_b_seconds']} seconds\n"
             f"  {keyname(s['rec_start_key'])} / {keyname(s['rec_stop_key'])}  =  manual record start / stop\n"
             f"  {keyname(s['stop_all_key'])}  =  stop whatever Soundpad is playing\n\n"
-            "Right-click a clip to play it, change its hotkey or delete it.\n\n"
+            "Right-click a clip to play it, change its hotkey or delete it. "
+            "Shift/Ctrl+click (or Ctrl+A) to select several and delete them at once.\n\n"
+            "Want a desktop shortcut? More ▾ → Create desktop shortcut.\n\n"
             "Each saved clip is added to Soundpad automatically and gets its own "
             "hotkey (Ctrl+Alt+1, Ctrl+Alt+2, ...). Press it to play the clip through "
             "your mic in Discord / games.\n\n"
@@ -490,37 +524,45 @@ class App:
         self.status = tk.StringVar(value="Starting...")
         self.listen = tk.StringVar(value="")
         self.sp_status = tk.StringVar(value="Soundpad: checking...")
-        self.status_lbl = tk.Label(top, textvariable=self.status, font=("Segoe UI", 13, "bold"))
+        self.status_lbl = tk.Label(top, textvariable=self.status, font=("Segoe UI", 13, "bold"),
+                                   bg=C["bg"], fg=C["fg"])
         self.status_lbl.pack(side="left")
-        ttk.Label(top, textvariable=self.sp_status).pack(side="right")
+        ttk.Label(top, textvariable=self.sp_status, foreground=C["muted"]).pack(side="right")
 
-        self.banner = tk.Frame(self.root, bg="#fff4c2", pady=4)   # shown when an update exists
+        self.banner = tk.Frame(self.root, bg=C["banner_bg"], pady=4)   # shown when an update exists
         mid = ttk.Frame(self.root, padding=(8, 0))
         mid.pack(fill="x")
         self.mid = mid
-        self.listen_lbl = tk.Label(mid, textvariable=self.listen, fg="green")
+        self.listen_lbl = tk.Label(mid, textvariable=self.listen, fg=C["green"], bg=C["bg"])
         self.listen_lbl.pack(side="left")
 
-        keys = ttk.Frame(self.root, padding=(8, 4, 8, 0))
+        keys = ttk.Frame(self.root, padding=(8, 6, 8, 0))
         keys.pack(fill="x")
-        self.keys_lbl = ttk.Label(keys)
+        self.keys_lbl = ttk.Label(keys, foreground=C["muted"])
         self.keys_lbl.pack(side="left")
         ttk.Button(keys, text="Help", command=self.show_help).pack(side="right")
-        upd = ttk.Button(keys, text="Update ▾")
-        upd.config(command=lambda: self.update_menu(upd))
-        upd.pack(side="right", padx=4)
+        more = ttk.Button(keys, text="More ▾")
+        more.config(command=lambda: self.more_menu(more))
+        more.pack(side="right", padx=4)
         ttk.Button(keys, text="Settings", command=self.change_keys).pack(side="right", padx=4)
         self.update_keys_label()
 
         cols = ("title", "hotkey")
-        self.tree = ttk.Treeview(self.root, columns=cols, show="headings", height=10)
+        list_fr = ttk.Frame(self.root)
+        list_fr.pack(fill="both", expand=True, padx=8, pady=8)
+        self.tree = ttk.Treeview(list_fr, columns=cols, show="headings", height=10, selectmode="extended")
         self.tree.heading("title", text="Recorded clip")
         self.tree.heading("hotkey", text="Hotkey")
-        self.tree.column("title", width=360)
+        self.tree.column("title", width=380)
         self.tree.column("hotkey", width=140, anchor="center")
-        self.tree.pack(fill="both", expand=True, padx=8, pady=8)
+        sb = ttk.Scrollbar(list_fr, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", lambda e: self.play_selected())
         self.tree.bind("<Delete>", lambda e: self.delete_selected())
+        self.tree.bind("<Control-a>", lambda e: (self.tree.selection_set(self.tree.get_children()), "break")[1])
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_selection_ui())
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="Play", command=self.play_selected)
@@ -532,20 +574,43 @@ class App:
 
         def popup(e):
             row = self.tree.identify_row(e.y)
-            if row:
+            if not row:
+                return
+            if row not in self.tree.selection():   # right-click outside the selection -> select just it
                 self.tree.selection_set(row)
-                self.tree.focus(row)
-                self.menu.tk_popup(e.x_root, e.y_root)
+            self.tree.focus(row)
+            self.update_selection_ui()
+            self.menu.tk_popup(e.x_root, e.y_root)
         self.tree.bind("<Button-3>", popup)
 
         btns = ttk.Frame(self.root, padding=(8, 0, 8, 8))
         btns.pack(fill="x")
-        ttk.Button(btns, text="Play", command=self.play_selected).pack(side="left")
-        ttk.Button(btns, text="Set hotkey...", command=self.rebind_selected).pack(side="left", padx=4)
+        self.play_btn = ttk.Button(btns, text="Play", command=self.play_selected)
+        self.play_btn.pack(side="left")
+        self.hk_btn = ttk.Button(btns, text="Set hotkey...", command=self.rebind_selected)
+        self.hk_btn.pack(side="left", padx=4)
         ttk.Button(btns, text="Clear hotkey", command=self.clear_selected).pack(side="left")
-        ttk.Button(btns, text="Delete", command=self.delete_selected).pack(side="left", padx=4)
+        self.del_btn = ttk.Button(btns, text="Delete", command=self.delete_selected)
+        self.del_btn.pack(side="left", padx=4)
+        self.sel_lbl = ttk.Label(btns, foreground=C["muted"],
+                                 text="Tip: Shift/Ctrl+click to select several, then Delete")
+        self.sel_lbl.pack(side="left", padx=8)
         ttk.Button(btns, text="Open folder",
                    command=lambda: os.startfile(self.st["save_dir"])).pack(side="right")
+
+    def update_selection_ui(self):
+        n = len(self.tree.selection())
+        single = "normal" if n <= 1 else "disabled"
+        self.play_btn.config(state=single)
+        self.hk_btn.config(state=single)
+        self.del_btn.config(text=f"Delete {n}" if n > 1 else "Delete")
+        # menu positions: 0 Play, 1 Set hotkey, 2 Clear hotkey, 3 Show in folder, 4 ---, 5 Delete
+        self.menu.entryconfig(0, state=single)
+        self.menu.entryconfig(1, state=single)
+        self.menu.entryconfig(2, label=f"Clear {n} hotkeys" if n > 1 else "Clear hotkey")
+        self.menu.entryconfig(5, label=f"Delete {n} clips" if n > 1 else "Delete")
+        self.sel_lbl.config(text=f"{n} selected" if n > 1 else
+                            "Tip: Shift/Ctrl+click to select several, then Delete")
 
     def update_keys_label(self):
         s = self.st
@@ -568,6 +633,9 @@ class App:
         sel = self.tree.selection()
         return int(sel[0]) if sel else None
 
+    def selected_all(self):
+        return sorted(int(i) for i in self.tree.selection())
+
     def set_status(self, text, color="black"):
         self.ui_q.put(("status", text, color))
 
@@ -578,10 +646,10 @@ class App:
                 kind = msg[0]
                 if kind == "status":
                     self.status.set(msg[1])
-                    self.status_lbl.config(fg=msg[2])
+                    self.status_lbl.config(fg=STATUS_COLORS.get(msg[2], msg[2]))
                 elif kind == "listen":
                     self.listen.set(msg[1])
-                    self.listen_lbl.config(fg=msg[2])
+                    self.listen_lbl.config(fg=STATUS_COLORS.get(msg[2], msg[2]))
                 elif kind == "refresh":
                     self.refresh_list()
                 elif kind == "hotkeys":
@@ -609,7 +677,7 @@ class App:
             self.status.set(f"● REC  {int(secs) // 60}:{int(secs) % 60:02d}   "
                             + (f"({keyname(self.st['rec_stop_key'])} to stop)" if self.st["rec_stop_key"]
                                else f"(no stop key - auto-stops at {self.st['rec_max_seconds'] // 60} min)"))
-            self.status_lbl.config(fg="red")
+            self.status_lbl.config(fg=C["red"])
             if secs > self.st["rec_max_seconds"] and not getattr(self, "_auto_stop", False):
                 self._auto_stop = True
                 self.audio_q.put(self._auto_stop_manual)
@@ -746,9 +814,12 @@ class App:
         if i is None:
             return
         win = tk.Toplevel(self.root)
+        win.withdraw()
         win.title("Set hotkey")
         win.geometry("300x90")
         tk.Label(win, text="Press the new key combo now...\n(Esc to cancel)", font=("Segoe UI", 11)).pack(expand=True)
+        dark_titlebar(win)
+        win.deiconify()
 
         def apply(combo):
             win.destroy()
@@ -768,12 +839,14 @@ class App:
         self.capture_combo(apply)
 
     def clear_selected(self):
-        i = self.selected()
-        if i is not None:
+        idx = self.selected_all()
+        if not idx:
+            return
+        for i in idx:
             self.st["clips"][i]["hotkey"] = None
-            save_state(self.st)
-            self.register_hotkeys()
-            self.refresh_list()
+        save_state(self.st)
+        self.register_hotkeys()
+        self.refresh_list()
 
     def reveal_selected(self):
         i = self.selected()
@@ -787,32 +860,46 @@ class App:
             os.startfile(self.st["save_dir"])
 
     def delete_selected(self):
-        i = self.selected()
-        if i is None:
+        clips = [self.st["clips"][i] for i in self.selected_all()]
+        if not clips:
             return
-        clip = self.st["clips"][i]
-        if not messagebox.askyesno("Delete clip", f"Delete \"{clip['title']}\"?\n\n"
-                                   "This removes it from Soundpad and deletes the .wav file."):
+        if len(clips) == 1:
+            question = f"Delete \"{clips[0]['title']}\"?"
+        else:
+            names = "\n".join(f"  • {c['title']}" for c in clips[:8])
+            more = f"\n  ...and {len(clips) - 8} more" if len(clips) > 8 else ""
+            question = f"Delete these {len(clips)} clips?\n\n{names}{more}"
+        if not messagebox.askyesno("Delete", question + "\n\nThey'll be removed from Soundpad "
+                                   "and the .wav files deleted."):
             return
         # drop from our list right away; Soundpad + file cleanup in background
-        self.st["clips"].remove(clip)
+        for c in clips:
+            self.st["clips"].remove(c)
         save_state(self.st)
         self.register_hotkeys()
         self.refresh_list()
+        self.update_selection_ui()
 
         def work():
-            msg, color = f"Deleted {clip['title']}", "black"
-            try:
-                if not self.sp.remove(clip["path"]):
-                    msg, color = f"Deleted file - remove \"{clip['title']}\" from Soundpad by hand", "orange"
-            except Exception:
-                msg, color = "Deleted - Soundpad not reachable, remove it there by hand", "orange"
-            try:
-                if os.path.exists(clip["path"]):
-                    os.remove(clip["path"])
-            except Exception as e:
-                msg, color = f"Couldn't delete file: {e}", "orange"
-            self.set_status(msg, color)
+            sp_left, file_errs = [], []
+            for c in clips:
+                try:
+                    if not self.sp.remove(c["path"]):
+                        sp_left.append(c["title"])
+                except Exception:
+                    sp_left.append(c["title"])
+                try:
+                    if os.path.exists(c["path"]):
+                        os.remove(c["path"])
+                except Exception:
+                    file_errs.append(c["title"])
+            what = clips[0]["title"] if len(clips) == 1 else f"{len(clips)} clips"
+            if file_errs:
+                self.set_status(f"Deleted {what}, but {len(file_errs)} file(s) couldn't be removed", "orange")
+            elif sp_left:
+                self.set_status(f"Deleted {what} - remove {len(sp_left)} from Soundpad by hand", "orange")
+            else:
+                self.set_status(f"Deleted {what}", "black")
         threading.Thread(target=work, daemon=True).start()
 
     BASE_KEYS = [("clip_a_key", "Save last clip A"),
@@ -844,6 +931,7 @@ class App:
 
     def change_keys(self):
         win = tk.Toplevel(self.root)
+        win.withdraw()                 # build hidden, then show with a dark title bar
         win.title("Settings")
         win.resizable(False, False)
         win.transient(self.root)
@@ -983,6 +1071,8 @@ class App:
         ttk.Button(bottom, text="Save", command=save).pack(side="right", padx=6)
         win.protocol("WM_DELETE_WINDOW", close)
         refresh_buttons()
+        dark_titlebar(win)
+        win.deiconify()
 
     def quit(self):
         try:
@@ -1008,6 +1098,82 @@ def version_tuple(v):
         return tuple(int(x) for x in str(v).split("."))
     except ValueError:
         return (0,)
+
+
+# ---------------------------------------------------------------- dark theme
+C = {
+    "bg": "#17181b",        # window
+    "panel": "#222327",     # list, inputs, buttons
+    "panel_hi": "#2e3036",  # hover / headings
+    "border": "#34363d",
+    "fg": "#e9e9ec",
+    "muted": "#9a9da6",
+    "accent": "#e5383b",    # logo red
+    "accent_hi": "#f25255",
+    "sel": "#5a1f22",       # selected rows
+    "green": "#4ade80",
+    "orange": "#fbbf24",
+    "red": "#f87171",
+    "banner_bg": "#3a2f12",
+    "banner_fg": "#fcd34d",
+}
+STATUS_COLORS = {"black": C["fg"], "green": C["green"], "orange": C["orange"], "red": C["red"]}
+
+
+def apply_dark_theme(root):
+    s = ttk.Style(root)
+    s.theme_use("clam")
+    s.configure(".", background=C["bg"], foreground=C["fg"], fieldbackground=C["panel"],
+                bordercolor=C["border"], lightcolor=C["panel"], darkcolor=C["panel"],
+                troughcolor=C["panel"], selectbackground=C["sel"], selectforeground=C["fg"],
+                insertcolor=C["fg"], font=("Segoe UI", 9))
+    s.configure("TButton", background=C["panel"], padding=(10, 4), focuscolor=C["panel"])
+    s.map("TButton", background=[("disabled", C["bg"]), ("pressed", C["border"]), ("active", C["panel_hi"])],
+          foreground=[("disabled", C["muted"])])
+    s.configure("Accent.TButton", background=C["accent"], foreground="#ffffff")
+    s.map("Accent.TButton", background=[("disabled", C["panel"]), ("active", C["accent_hi"])])
+    s.configure("Treeview", background=C["panel"], fieldbackground=C["panel"], foreground=C["fg"],
+                rowheight=24, borderwidth=0)
+    s.map("Treeview", background=[("selected", C["sel"])], foreground=[("selected", "#ffffff")])
+    s.configure("Treeview.Heading", background=C["panel_hi"], foreground=C["muted"], relief="flat",
+                font=("Segoe UI", 9, "bold"))
+    s.map("Treeview.Heading", background=[("active", C["border"])])
+    s.configure("TLabelframe", background=C["bg"], bordercolor=C["border"])
+    s.configure("TLabelframe.Label", background=C["bg"], foreground=C["muted"])
+    s.configure("TCheckbutton", background=C["bg"], indicatorbackground=C["panel"],
+                indicatorforeground=C["accent"])
+    s.map("TCheckbutton", background=[("active", C["bg"])])
+    s.configure("TSpinbox", fieldbackground=C["panel"], arrowcolor=C["fg"], background=C["panel"])
+    s.configure("Vertical.TScrollbar", background=C["panel"], arrowcolor=C["muted"])
+    root.configure(bg=C["bg"])
+    # plain tk widgets (Labels, Menus, Toplevels) created after this
+    root.option_add("*Background", C["bg"])
+    root.option_add("*Foreground", C["fg"])
+    root.option_add("*Menu.background", C["panel"])
+    root.option_add("*Menu.foreground", C["fg"])
+    root.option_add("*Menu.activeBackground", C["accent"])
+    root.option_add("*Menu.activeForeground", "#ffffff")
+    root.option_add("*Menu.relief", "flat")
+
+
+def dark_titlebar(win):
+    """Ask Windows 10/11 for a dark title bar on this window (silently ignored elsewhere)."""
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        on = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new id, then pre-20H1 id)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(on), ctypes.sizeof(on)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def desktop_dir():
+    buf = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf) == 0 and buf.value:
+        return buf.value                      # CSIDL_DESKTOPDIRECTORY (handles OneDrive)
+    return os.path.join(os.path.expanduser("~"), "Desktop")
 
 
 GITHUB_REPO = "damif99/soundpad-recorder"
@@ -1104,6 +1270,12 @@ def main():
             messagebox.showinfo(APP_NAME, "Soundpad Recorder is already running.")
         raise SystemExit
     App().run()
+
+
+
+# ---- embedded app icon (generated from logo; used for window + taskbar) ----
+ICON_PNG_32 = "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"
+ICON_PNG_64 = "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"
 
 
 if __name__ == "__main__":
