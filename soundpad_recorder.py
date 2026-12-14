@@ -29,7 +29,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.8"        # bump this before running make_update.py
+VERSION = "1.9"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -1619,6 +1619,13 @@ CHANGELOG = {
            "• Closing the window now keeps the app in the tray so hotkeys keep working\n"
            "   (click the tray icon to open it, right-click → Quit to close)\n"
            "• Optional: auto-level new clips so they're all about the same volume (Settings)",
+    "1.9": "• Effects in the clip editor (right-click a clip → ✂ Edit clip...):\n"
+           "   Echo, Reverb, Pitch, Speed, Bass boost, Muffled, Phone / radio, Reverse\n"
+           "• Presets: Cathedral, Demon, Chipmunk, Slowed + reverb, Phone call,\n"
+           "   Bass boosted, Next room, Canyon echo and more - pick one and it plays\n"
+           "• Press Play to hear the effects before saving\n"
+           "• Effects never distort - loud results are turned down automatically\n"
+           "• Save changes (Restore original undoes it) or Save as new clip to keep both",
 }
 
 
@@ -1897,6 +1904,230 @@ def fmt_time(sec):
     return f"{int(sec // 60)}:{sec % 60:05.2f}"
 
 
+# ======================================================================= clip effects
+# Pure numpy (already bundled in every exe), so updates never need anything new.
+# Audio in/out: float32 arrays shaped (frames, channels) on the int16 scale.
+
+class EffectsCancelled(Exception):
+    pass
+
+
+EFFECT_DEFAULTS = {
+    "reverse": False,
+    "speed_on": False, "speed": 1.0,          # 0.5 .. 2.0 x (pitch follows, like a tape)
+    "pitch_on": False, "pitch": 0,            # -12 .. +12 semitones, same length
+    "echo_on": False, "echo_delay": 300, "echo_amount": 50,   # ms, %
+    "reverb_on": False, "reverb_size": 50, "reverb_mix": 35,  # %, %
+    "bass_on": False, "bass": 12,             # dB
+    "muffle_on": False, "muffle": 60,         # %
+    "phone_on": False, "phone_grit": 30,      # %
+}
+
+EFFECT_PRESETS = {
+    "Cathedral": {"reverb_on": True, "reverb_size": 90, "reverb_mix": 55},
+    "Bathroom": {"reverb_on": True, "reverb_size": 15, "reverb_mix": 45},
+    "Canyon echo": {"echo_on": True, "echo_delay": 450, "echo_amount": 60},
+    "Demon": {"pitch_on": True, "pitch": -7, "reverb_on": True, "reverb_size": 45, "reverb_mix": 25,
+              "bass_on": True, "bass": 6},
+    "Chipmunk": {"pitch_on": True, "pitch": 8},
+    "Slowed + reverb": {"speed_on": True, "speed": 0.8, "reverb_on": True, "reverb_size": 65, "reverb_mix": 40},
+    "Sped up": {"speed_on": True, "speed": 1.35},
+    "Phone call": {"phone_on": True, "phone_grit": 25},
+    "Walkie-talkie": {"phone_on": True, "phone_grit": 75},
+    "Next room": {"muffle_on": True, "muffle": 70, "reverb_on": True, "reverb_size": 30, "reverb_mix": 30},
+    "Bass boosted": {"bass_on": True, "bass": 18},
+    "Reversed": {"reverse": True},
+}
+
+
+def effects_active(e):
+    return bool(e["reverse"] or (e["speed_on"] and e["speed"] != 1.0) or (e["pitch_on"] and e["pitch"] != 0)
+                or e["echo_on"] or e["reverb_on"] or (e["bass_on"] and e["bass"] > 0)
+                or (e["muffle_on"] and e["muffle"] > 0) or e["phone_on"])
+
+
+def _fft_convolve(x, h, abort, block=1 << 16):
+    """Overlap-add convolution. x (n, ch); h (L,) or (L, ch). Returns n + L - 1 frames."""
+    if h.ndim == 1:
+        h = h[:, None]
+    n, ch = x.shape
+    L = len(h)
+    size = 1 << int(np.ceil(np.log2(block + L - 1)))
+    H = np.fft.rfft(h, size, axis=0)
+    out = np.zeros((n + L - 1, ch), dtype=np.float32)
+    for a in range(0, n, block):
+        if abort():
+            raise EffectsCancelled
+        seg = x[a:a + block]
+        y = np.fft.irfft(np.fft.rfft(seg, size, axis=0) * H, size, axis=0)[:len(seg) + L - 1]
+        out[a:a + len(y)] += y
+    return out
+
+
+def _eq(x, rate, gain_fn, abort, taps=8192):
+    """Linear-phase filter with the given magnitude response gain_fn(freqs_hz). Same length out."""
+    f = np.fft.rfftfreq(taps, 1 / rate)
+    h = np.roll(np.fft.irfft(gain_fn(f).astype(np.float64), taps), taps // 2) * np.hanning(taps)
+    return _fft_convolve(x, h.astype(np.float32), abort)[taps // 2: taps // 2 + len(x)]
+
+
+def _resample(x, new_len):
+    """Stretch/squeeze x to new_len frames by linear interpolation."""
+    new_len = max(1, int(new_len))
+    if len(x) < 2:
+        return np.repeat(x[:1] if len(x) else np.zeros((1, x.shape[1]), np.float32), new_len, axis=0)
+    pos = np.linspace(0, len(x) - 1, new_len)
+    src = np.arange(len(x))
+    return np.stack([np.interp(pos, src, x[:, c]) for c in range(x.shape[1])], axis=1).astype(np.float32)
+
+
+def _lowpass_for_squeeze(x, rate, factor, abort):
+    """Before playing back `factor` times faster, cut what would alias above Nyquist."""
+    if factor <= 1.0:
+        return x
+    fc = 0.47 * rate / factor
+    return _eq(x, rate, lambda f: 1 / np.sqrt(1 + (f / fc) ** 16), abort, taps=2048)
+
+
+def _time_stretch(x, s, abort, N=2048, H=512):
+    """Phase vocoder: make x s times longer without changing pitch."""
+    n, ch = x.shape
+    win = np.hanning(N + 1)[:N].astype(np.float32)[:, None]
+    xp = np.concatenate([np.zeros((N // 2, ch), np.float32), x, np.zeros((N, ch), np.float32)])
+    nframes = (len(xp) - N) // H + 1
+    omega = (2 * np.pi * H * np.arange(N // 2 + 1) / N)[:, None]
+    cache = {}
+
+    def frame(j):
+        if j not in cache:
+            if len(cache) > 4:
+                cache.clear()
+            cache[j] = np.fft.rfft(xp[j * H:j * H + N] * win, axis=0)
+        return cache[j]
+
+    steps = np.arange(0, nframes - 1, 1 / s)
+    out = np.zeros((len(steps) * H + N, ch), dtype=np.float32)
+    phase = np.angle(frame(0))
+    for k, t in enumerate(steps):
+        if k % 256 == 0 and abort():
+            raise EffectsCancelled
+        j = int(t)
+        a = t - j
+        f0, f1 = frame(j), frame(j + 1)
+        mag = (1 - a) * np.abs(f0) + a * np.abs(f1)
+        out[k * H:k * H + N] += np.fft.irfft(mag * np.exp(1j * phase), N, axis=0).astype(np.float32) * win
+        d = np.angle(f1) - np.angle(f0) - omega
+        d -= 2 * np.pi * np.round(d / (2 * np.pi))
+        phase = phase + omega + d
+    out /= 1.5                                  # hann^2 overlap at 75% sums to 1.5
+    want = int(round(n * s))
+    return out[N // 2:N // 2 + want]
+
+
+def fx_speed(x, rate, speed, abort):
+    return _resample(_lowpass_for_squeeze(x, rate, speed, abort), len(x) / speed)
+
+
+def fx_pitch(x, rate, semitones, abort):
+    r = 2 ** (semitones / 12)
+    y = _time_stretch(x, r, abort)
+    return _resample(_lowpass_for_squeeze(y, rate, r, abort), len(x))
+
+
+def fx_echo(x, rate, delay_ms, amount):
+    a = amount / 100
+    d = max(1, int(rate * delay_ms / 1000))
+    g, fb = 0.15 + 0.55 * a, 0.2 + 0.6 * a
+    m = int(min(40, max(1, np.ceil(np.log(0.02 / g) / np.log(fb)))))
+    n = len(x)
+    out = np.zeros((n + m * d, x.shape[1]), dtype=np.float32)
+    out[:n] += x
+    for k in range(1, m + 1):
+        out[k * d:k * d + n] += x * (g * fb ** (k - 1))
+    return out
+
+
+def fx_reverb(x, rate, size, mix, abort):
+    s, wet_amt = size / 100, mix / 100
+    t60 = 0.25 * (5 / 0.25) ** s                # 0.25 s (small room) .. 5 s (cathedral)
+    pre = int(rate * (0.005 + 0.04 * s))
+    L = int(t60 * rate)
+    rng = np.random.default_rng(1234)           # fixed: preview and saved clip sound identical
+    t = np.arange(L) / rate
+    ir = rng.standard_normal((L, 2)) * np.exp(-6.91 * t / t60)[:, None]
+    ir[:int(rate * 0.004)] *= np.linspace(0, 1, int(rate * 0.004))[:, None]
+    fc = 9000 - 6000 * s                        # bigger rooms sound darker
+    spec = np.fft.rfft(ir, axis=0) / np.sqrt(1 + (np.fft.rfftfreq(L, 1 / rate) / fc) ** 2)[:, None]
+    ir = np.fft.irfft(spec, L, axis=0)
+    ir /= np.sqrt((ir ** 2).sum(axis=0, keepdims=True)) + 1e-12
+    ir = np.concatenate([np.zeros((pre, 2)), ir]).astype(np.float32)
+    if x.shape[1] == 1:
+        ir = ir[:, :1]
+    wet = _fft_convolve(x, ir, abort)
+    out = wet * wet_amt
+    out[:len(x)] += x * (1 - 0.5 * wet_amt)
+    return out
+
+
+def fx_bass(x, rate, db, abort):
+    A = 10 ** (db / 20)
+
+    def g(f):
+        f = np.maximum(f, 1e-3)
+        return (1 + (A - 1) / (1 + (f / 120) ** 4)) / np.sqrt(1 + (25 / f) ** 8)
+    return _eq(x, rate, g, abort)
+
+
+def fx_muffle(x, rate, amount, abort):
+    fc = 4000 * (300 / 4000) ** (amount / 100)  # 4 kHz (slight) .. 300 Hz (through a wall)
+    return _eq(x, rate, lambda f: 1 / np.sqrt(1 + (f / fc) ** 8), abort)
+
+
+def fx_phone(x, rate, grit, abort):
+    def g(f):
+        f = np.maximum(f, 1e-3)
+        return 1 / np.sqrt(1 + (400 / f) ** 8) / np.sqrt(1 + (f / 3200) ** 8)
+    y = _eq(x.mean(axis=1, keepdims=True), rate, g, abort)
+    peak = float(np.abs(y).max()) if y.size else 0.0
+    if peak > 0:
+        k = 1 + grit / 100 * 9
+        y = np.tanh(k * y / peak) / np.tanh(k) * peak
+    return np.repeat(y, x.shape[1], axis=1)
+
+
+def apply_effects(audio, rate, e, abort=lambda: False):
+    """audio: int16 (frames, ch). Returns int16 with every switched-on effect applied,
+    peak-limited so the result never distorts (bass boost can't turn into ear-rape)."""
+    if not effects_active(e) or len(audio) == 0:
+        return audio
+    x = audio.astype(np.float32)
+    if e["reverse"]:
+        x = x[::-1].copy()
+    if e["phone_on"]:
+        x = fx_phone(x, rate, e["phone_grit"], abort)
+    if e["muffle_on"] and e["muffle"] > 0:
+        x = fx_muffle(x, rate, e["muffle"], abort)
+    if e["bass_on"] and e["bass"] > 0:
+        x = fx_bass(x, rate, e["bass"], abort)
+    if e["pitch_on"] and e["pitch"] != 0:
+        x = fx_pitch(x, rate, e["pitch"], abort)
+    if e["speed_on"] and e["speed"] != 1.0:
+        x = fx_speed(x, rate, e["speed"], abort)
+    if e["echo_on"]:
+        x = fx_echo(x, rate, e["echo_delay"], e["echo_amount"])
+    if e["reverb_on"]:
+        x = fx_reverb(x, rate, e["reverb_size"], e["reverb_mix"], abort)
+    # cut the silent end of any echo / reverb tail
+    loud = np.nonzero(np.abs(x).max(axis=1) > 8)[0]
+    if len(loud):
+        x = x[:loud[-1] + 1 + int(rate * 0.05)]
+    peak = float(np.abs(x).max()) if x.size else 0.0
+    limit = 0.95 * 32767
+    if peak > limit:
+        x *= limit / peak
+    return np.clip(x, -32768, 32767).astype(np.int16)
+
+
 class EditorPlayer:
     """Plays part of a clip to the default speakers on its own thread (never through Soundpad).
     Keeps one output stream open so scrubbing can fire short snippets quickly."""
@@ -1913,11 +2144,12 @@ class EditorPlayer:
         self.alive = True
         self.error = None
         self.fx = None           # fx(block, first_frame) -> block: live volume / fades preview
+        self.buf = None          # when set, the effects preview being played (no fx on top)
         threading.Thread(target=self._run, daemon=True).start()
 
-    def play(self, start, end):
+    def play(self, start, end, buf=None):
         with self.lock:
-            self.req = (int(start), int(end))
+            self.req = (int(start), int(end), buf)
         self.wake.set()
 
     def stop(self):
@@ -1948,14 +2180,15 @@ class EditorPlayer:
                     req, self.req = self.req, None
                 if req:
                     if req[0] == "stop":
-                        self.playing, self.pos = False, None
+                        self.playing, self.pos, self.buf = False, None, None
                     else:
-                        i, end = req
+                        i, end, self.buf = req
                         self.playing = True
                 if self.playing and i < end:
                     j = min(end, i + self.CHUNK)
-                    block = self.audio[i:j]
-                    if self.fx:
+                    buf = self.buf
+                    block = (buf if buf is not None else self.audio)[i:j]
+                    if self.fx and buf is None:
                         block = self.fx(block, i)
                     if block.shape[1] != out_ch:     # mono <-> stereo
                         mono = block.mean(axis=1, keepdims=True)
@@ -1964,7 +2197,7 @@ class EditorPlayer:
                     i = j
                     self.pos = i
                     if i >= end:
-                        self.playing, self.pos = False, None
+                        self.playing, self.pos, self.buf = False, None, None
                 else:
                     self.wake.wait(0.05)
                     self.wake.clear()
@@ -1991,6 +2224,11 @@ class ClipEditor:
         self.player = EditorPlayer(self.audio, self.rate)
         self.player.fx = self.apply_fx
         self.gain_db, self.fade_in, self.fade_out = 0.0, 0.0, 0.0
+        self.efx = dict(EFFECT_DEFAULTS)
+        self.preview = None        # (key, int16 audio) - the effects result you hear on Play
+        self.job = None            # background effects render in progress
+        self.last_key, self.key_time = None, 0.0
+        self.pending_play = None   # Play pressed while still rendering: offset to start at
         self.drag = None
         self.was_playing = False
         self.last_snip = 0.0
@@ -2034,6 +2272,8 @@ class ClipEditor:
             sb.pack(side="left")
             sb.bind("<KeyRelease>", lambda e: self.on_fx())
             ttk.Label(fx, text="s").pack(side="left", padx=(2, 0))
+
+        self.build_effects(win)
 
         row1 = ttk.Frame(win)
         row1.pack(fill="x", padx=12, pady=(8, 4))
@@ -2141,7 +2381,7 @@ class ClipEditor:
 
     @property
     def has_changes(self):
-        return self.start != 0 or self.end != self.n or self.fx_active
+        return self.start != 0 or self.end != self.n or self.fx_active or effects_active(self.efx)
 
     def x_of(self, frame):
         return frame / max(1, self.n) * self.W
@@ -2167,7 +2407,7 @@ class ClipEditor:
             inside = xs <= x <= xe
             k = float(g[x]) if inside else 1.0
             top, bot = hi * k * self.scale, lo * k * self.scale
-            clipped = inside and max(abs(hi), abs(lo)) * k > 32767
+            clipped = inside and max(abs(hi), abs(lo)) * k > 32767 and not effects_active(self.efx)
             cv.create_line(x, mid - min(lim, top), x, mid - max(-lim, bot) + 1,
                            fill=(C["orange"] if clipped else C["accent"]) if inside else "#4a4c54")
         for x in (xs, xe):                                                       # trim handles
@@ -2178,7 +2418,15 @@ class ClipEditor:
         self.update_times()
 
     def move_head(self):
-        f = self.player.pos if self.player.pos is not None else self.cursor
+        pos, buf = self.player.pos, self.player.buf
+        if pos is not None and buf is not None:       # playing the effects result: map back onto the clip
+            body = max(1.0, (self.end - self.start) / self.speed_factor)
+            frac = min(1.0, pos / body)
+            if self.efx["reverse"]:
+                frac = 1 - frac
+            f = self.start + frac * (self.end - self.start)
+        else:
+            f = pos if pos is not None else self.cursor
         x = self.x_of(f)
         self.cv.coords(self.head, x, 0, x, self.H)
 
@@ -2192,10 +2440,177 @@ class ClipEditor:
         if not self.win.winfo_exists():
             return
         self.move_head()
+        self.fx_tick()
         if self.player.error:
             err, self.player.error = self.player.error, None
             messagebox.showerror("Edit clip", f"Couldn't play audio:\n{err}", parent=self.win)
         self.win.after(30, self.tick)
+
+    # ------------------------------------------------------------ effects
+    def build_effects(self, win):
+        box = ttk.LabelFrame(win, text="Effects  (tick one, drag its sliders - Play lets you hear it before saving)",
+                             padding=(8, 4))
+        box.pack(fill="x", padx=12, pady=(8, 0))
+        top = ttk.Frame(box)
+        top.grid(row=0, column=0, sticky="we", pady=(0, 4))
+        box.columnconfigure(0, weight=1)
+        ttk.Label(top, text="Preset").pack(side="left")
+        self.preset_var = tk.StringVar()
+        cb = ttk.Combobox(top, textvariable=self.preset_var, values=list(EFFECT_PRESETS), state="readonly", width=16)
+        cb.pack(side="left", padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: (self.apply_preset(self.preset_var.get()), self.cv.focus_set()))
+        ttk.Button(top, text="Clear effects", takefocus=0,
+                   command=lambda: (self.set_effects(EFFECT_DEFAULTS), self.preset_var.set(""))).pack(side="left")
+        self.fx_lbl = ttk.Label(top, foreground=C["muted"])
+        self.fx_lbl.pack(side="right")
+
+        self.ev = {}
+        left = [("Echo", "echo_on", [("Delay", "echo_delay", 50, 1000), ("Amount", "echo_amount", 0, 100)]),
+                ("Reverb", "reverb_on", [("Size", "reverb_size", 0, 100), ("Mix", "reverb_mix", 0, 100)]),
+                ("Pitch", "pitch_on", [("", "pitch", -12, 12)]),
+                ("Speed", "speed_on", [("", "speed", 0.5, 2.0)])]
+        right = [("Bass boost", "bass_on", [("", "bass", 0, 24)]),
+                 ("Muffled", "muffle_on", [("", "muffle", 0, 100)]),
+                 ("Phone / radio", "phone_on", [("Grit", "phone_grit", 0, 100)]),
+                 ("Reverse", "reverse", [])]
+        cols = ttk.Frame(box)
+        cols.grid(row=1, column=0, sticky="w")
+        for c, (items, name_w) in enumerate(((left, 7), (right, 13))):
+            colf = ttk.Frame(cols)
+            colf.grid(row=0, column=c, sticky="nw", padx=(0, 18) if c == 0 else 0)
+            for name, on_key, sliders in items:
+                row = ttk.Frame(colf)
+                row.pack(anchor="w", pady=1)
+                v = self.ev[on_key] = tk.BooleanVar(value=self.efx[on_key])
+                ttk.Checkbutton(row, text=name, variable=v, width=name_w, takefocus=0,
+                                command=self.on_effects).pack(side="left")
+                for label, key, lo, hi in sliders:
+                    ttk.Label(row, text=label, foreground=C["muted"], width=7, anchor="e").pack(side="left")
+                    var = self.ev[key] = tk.DoubleVar(value=self.efx[key])
+                    ttk.Scale(row, from_=lo, to=hi, variable=var, length=110,
+                              command=lambda val, k=on_key: self.on_effects(turn_on=k)).pack(side="left", padx=4)
+                    lbl = ttk.Label(row, width=7, font=("Consolas", 9))
+                    lbl.pack(side="left")
+                    self.ev[key + "_lbl"] = lbl
+        self.on_effects()
+
+    @staticmethod
+    def effect_text(key, v):
+        return {"echo_delay": f"{v:.0f} ms", "pitch": f"{v:+.0f} st" if v else "0 st",
+                "speed": f"{v:.2f}x", "bass": f"+{v:.0f} dB"}.get(key, f"{v:.0f}%")
+
+    def on_effects(self, turn_on=None):
+        if turn_on and turn_on != "reverse":
+            self.ev[turn_on].set(True)             # moving a slider switches its effect on
+        for key, var in self.ev.items():
+            if key.endswith("_lbl"):
+                continue
+            v = var.get()
+            if isinstance(EFFECT_DEFAULTS[key], bool):
+                self.efx[key] = bool(v)
+                continue
+            v = float(v)
+            if key == "speed":
+                v = round(v * 20) / 20
+            elif key == "echo_delay":
+                v = int(round(v / 10) * 10)
+            else:
+                v = int(round(v))
+            self.efx[key] = v
+            self.ev[key + "_lbl"].config(text=self.effect_text(key, v))
+        self.redraw()
+
+    def set_effects(self, values):
+        for key, var in self.ev.items():
+            if not key.endswith("_lbl"):
+                var.set(values.get(key, EFFECT_DEFAULTS[key]))
+        self.on_effects()
+
+    def apply_preset(self, name):
+        self.set_effects({**EFFECT_DEFAULTS, **EFFECT_PRESETS.get(name, {})})
+        self.preset_var.set(name)
+        self.play_selection()
+
+    @property
+    def speed_factor(self):
+        return self.efx["speed"] if self.efx["speed_on"] and self.efx["speed"] > 0 else 1.0
+
+    def fx_key(self):
+        return (id(self.audio), self.start, self.end, self.gain_db, self.fade_in, self.fade_out,
+                tuple(sorted(self.efx.items())))
+
+    def start_render(self, key):
+        base, efx = self.render(), dict(self.efx)
+        job = {"key": key, "done": False, "out": None, "err": None}
+        self.job = job
+
+        def work():
+            try:
+                job["out"] = apply_effects(base, self.rate, efx, abort=lambda: self.job is not job)
+            except EffectsCancelled:
+                pass
+            except Exception as e:
+                job["err"] = str(e)
+            job["done"] = True
+        threading.Thread(target=work, daemon=True).start()
+
+    def fx_tick(self):
+        """Keeps an effects preview rendered in the background (re-done ~0.25 s after the last change)."""
+        if not effects_active(self.efx):
+            self.pending_play = None
+            self.fx_lbl.config(text="")
+            return
+        now = time.monotonic()
+        key = self.fx_key()
+        if key != self.last_key:
+            self.last_key, self.key_time = key, now
+        job = self.job
+        if job and job["done"]:
+            self.job = None
+            if job["err"]:
+                self.fx_lbl.config(text="Effect failed: " + job["err"][:60], foreground=C["orange"])
+                self.pending_play = None
+                return
+            if job["out"] is not None:
+                self.preview = (job["key"], job["out"])
+        if self.preview and self.preview[0] == key:
+            out = self.preview[1]
+            self.fx_lbl.config(text=f"Effects on - result {fmt_time(len(out) / self.rate)}",
+                               foreground=C["green"])
+            if self.pending_play is not None:
+                off, self.pending_play = self.pending_play, None
+                self.player.play(min(off, len(out)), len(out), out)
+            return
+        self.fx_lbl.config(text="Effects on - working...", foreground=C["muted"])
+        if (self.job is None or self.job["key"] != key) and (now - self.key_time > 0.25 or self.pending_play is not None):
+            self.start_render(key)
+
+    def play_fx(self, offset):
+        self.player.stop()
+        key = self.fx_key()
+        if self.preview and self.preview[0] == key:
+            out = self.preview[1]
+            self.player.play(min(offset, len(out)), len(out), out)
+        else:
+            self.pending_play = offset             # starts as soon as the render is ready
+            self.fx_tick()
+
+    def final_render(self):
+        """What gets saved: trim + volume + fades + effects."""
+        if not effects_active(self.efx):
+            return self.render()
+        key = self.fx_key()
+        if self.preview and self.preview[0] == key:
+            return self.preview[1]
+        self.win.config(cursor="watch")
+        self.win.update_idletasks()
+        try:
+            return apply_effects(self.render(), self.rate, dict(self.efx))
+        except Exception as e:
+            messagebox.showerror("Edit clip", f"Couldn't apply the effects:\n{e}", parent=self.win)
+            return None
+        finally:
+            self.win.config(cursor="")
 
     # -------------------------------------------------------------- mouse
     def on_hover(self, e):
@@ -2233,7 +2648,7 @@ class ClipEditor:
     def on_release(self, e):
         if self.drag == "cursor":
             if self.was_playing:
-                self.player.play(self.cursor, self.end if self.cursor < self.end else self.n)
+                self.play_from_cursor()
             else:
                 self.player.stop()
         self.drag = None
@@ -2248,10 +2663,20 @@ class ClipEditor:
     # ------------------------------------------------------------ buttons
     def play_selection(self):
         self.cursor = self.start
-        self.player.play(self.start, self.end)
+        if effects_active(self.efx):
+            self.play_fx(0)
+        else:
+            self.player.play(self.start, self.end)
 
     def play_from_cursor(self):
-        self.player.play(self.cursor, self.end if self.cursor < self.end else self.n)
+        if effects_active(self.efx):
+            body = self.end - self.start
+            frac = (self.cursor - self.start) / body if self.start <= self.cursor < self.end and body else 0.0
+            if self.efx["reverse"]:
+                frac = 1 - frac if frac else 0.0
+            self.play_fx(int(frac * body / self.speed_factor))
+        else:
+            self.player.play(self.cursor, self.end if self.cursor < self.end else self.n)
 
     def stop(self):
         self.player.stop()
@@ -2288,15 +2713,20 @@ class ClipEditor:
         self.vol.set(0)
         self.fi_var.set("0")
         self.fo_var.set("0")
+        self.set_effects(EFFECT_DEFAULTS)
+        self.preset_var.set("")
+        self.preview = None
         self.on_fx()
 
     def save_trim(self):
         if not self.has_changes:
-            messagebox.showinfo("Edit clip", "Nothing changed yet - trim it, change the volume or add a fade first.",
-                                parent=self.win)
+            messagebox.showinfo("Edit clip", "Nothing changed yet - trim it, change the volume, add a fade "
+                                "or switch on an effect first.", parent=self.win)
             return
         self.player.stop()
-        trimmed = self.render()
+        trimmed = self.final_render()
+        if trimmed is None:
+            return
         try:
             backup = original_backup_path(self.path)
             if not os.path.exists(backup):           # keep the very first original only
@@ -2312,7 +2742,9 @@ class ClipEditor:
 
     def save_as_new(self):
         self.player.stop()
-        part = self.render()
+        part = self.final_render()
+        if part is None:
+            return
         base = f"{self.clip['title']} (edit)"
         title, n = base, 2
         while os.path.exists(os.path.join(self.app.st["save_dir"], title + ".wav")):
@@ -2345,6 +2777,7 @@ class ClipEditor:
         self.app.set_status(f"Restored original {self.clip['title']}", "green")
 
     def close(self):
+        self.job = None                               # stops a running effects render
         self.player.close()
         if self.win.winfo_exists():
             self.win.destroy()

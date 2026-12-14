@@ -41,6 +41,7 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 **Edit a clip:** right-click it → **✂ Edit clip…**
 - Drag the red handles to trim, click or drag the waveform to scrub, Space to play/stop.
 - **Volume** slider, **Normalize** (makes it as loud as it can go without distorting), **Fade in / Fade out**. You hear changes live; orange in the waveform means it would distort.
+- **Effects:** Echo (delay + amount), Reverb (size + mix), Pitch (−12…+12 semitones, same length), Speed (0.5×–2×), Bass boost, Muffled, Phone / radio (with grit), Reverse. Tick an effect or drag its slider, press Play to hear it. **Presets** (Cathedral, Demon, Chipmunk, Slowed + reverb, Phone call, Bass boosted, Next room, Canyon echo…) set the sliders in one click. Results are auto-limited so they never distort.
 - *Save changes* overwrites the clip (its hotkey keeps working; the original is backed up and **↺ Restore original** puts it back). *Save as new clip* keeps the original.
 - Editor playback goes to your speakers only, not your mic.
 
