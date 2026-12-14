@@ -15,6 +15,8 @@ import ctypes
 import json
 import os
 import queue
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -29,7 +31,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.9"        # bump this before running make_update.py
+VERSION = "1.9.1"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -393,6 +395,9 @@ class App:
             self.set_status(f"Updated to v{VERSION} ✓", "green")
         self.root.after(900, self.announce_updates)
         threading.Thread(target=cleanup_stale_temp_dirs, daemon=True).start()
+        self.root.after(20000, self.watch_runtime)
+        if "--tray" in sys.argv:              # restarted itself while hidden in the tray: stay hidden
+            self.root.after(500, lambda: self.root.withdraw() if self.tray and self.tray.working else None)
         if self.st.get("auto_update_check", True) and getattr(sys, "frozen", False):
             self.root.after(3000, lambda: self.check_online(silent=True))
 
@@ -462,6 +467,10 @@ class App:
         if not silent and self.script_version_notice():
             return
 
+        if not runtime_intact():
+            self.self_restart()
+            return
+
         def work():
             try:
                 ver, url, page = fetch_latest_release()
@@ -473,6 +482,24 @@ class App:
                 if not silent:
                     self.ui_q.put(("error", f"Couldn't check for updates:\n{e}"))
         threading.Thread(target=work, daemon=True).start()
+
+    def watch_runtime(self):
+        """If Windows (or anything) deletes this run's unpacked files, the app slowly breaks
+        (update checks fail, etc.). Notice it and restart fresh - hotkeys come straight back."""
+        if not runtime_intact():
+            if self.buffer and self.buffer.manual_recording:
+                self.root.after(5000, self.watch_runtime)      # don't cut a recording short
+            else:
+                self.self_restart()
+            return
+        self.root.after(20000, self.watch_runtime)
+
+    def self_restart(self):
+        hidden = self.root.state() == "withdrawn"
+        self.quit()
+        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+        env.pop("SPR_UPDATED", None)
+        subprocess.Popen([sys.executable, "--restart"] + (["--tray"] if hidden else []), close_fds=True, env=env)
 
     def show_update_banner(self, ver, url, page):
         import webbrowser
@@ -1626,6 +1653,9 @@ CHANGELOG = {
            "• Press Play to hear the effects before saving\n"
            "• Effects never distort - loud results are turned down automatically\n"
            "• Save changes (Restore original undoes it) or Save as new clip to keep both",
+    "1.9.1": "• Fixed \"Couldn't check for updates ... base_library.zip\": if Windows deletes the\n"
+             "   app's temporary files while it's running, it now restarts itself automatically\n"
+             "• The leftover-file cleanup never touches a copy that's still running",
 }
 
 
@@ -1885,6 +1915,7 @@ def cleanup_stale_temp_dirs():
     import tempfile
     me = os.path.normcase(os.path.abspath(getattr(sys, "_MEIPASS", "")))
     removed = 0
+    in_use_probe = f"python{sys.version_info[0]}{sys.version_info[1]}.dll"
     for d in glob.glob(os.path.join(tempfile.gettempdir(), "_MEI*")):
         try:
             if os.path.normcase(os.path.abspath(d)) == me or not os.path.isdir(d):
@@ -1892,11 +1923,26 @@ def cleanup_stale_temp_dirs():
             ours = os.path.exists(os.path.join(d, "icon.ico")) and glob.glob(os.path.join(d, "_portaudiowpatch*"))
             if not ours or time.time() - os.path.getmtime(d) < 60:
                 continue
+            # A running copy has its Python DLL loaded, so deleting it fails: then leave the
+            # WHOLE folder alone (deleting the rest would break that copy).
+            probe = os.path.join(d, in_use_probe)
+            if os.path.exists(probe):
+                try:
+                    os.remove(probe)
+                except OSError:
+                    continue
             shutil.rmtree(d, ignore_errors=True)
             removed += not os.path.exists(d)
         except Exception:
             pass
     return removed
+
+
+def runtime_intact():
+    """False if this run's unpacked files (the onefile temp folder) have been deleted under us."""
+    if not getattr(sys, "frozen", False):
+        return True
+    return os.path.exists(os.path.join(getattr(sys, "_MEIPASS", ""), "base_library.zip"))
 
 
 def fmt_time(sec):
