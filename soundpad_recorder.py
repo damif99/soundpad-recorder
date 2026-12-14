@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.12"        # bump this before running make_update.py
+VERSION = "1.12.1"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -797,12 +797,10 @@ class App:
         for col in cols:
             self.tree.heading(col, command=lambda c=col: self.sort_by(c))
         self.tree.column("fav", width=44, minwidth=44, stretch=False, anchor="center")
-        from tkinter import font as tkfont
-        try:
-            fnt = tkfont.Font(font=ttk.Style().lookup("Treeview", "font") or "TkDefaultFont")
-        except Exception:
-            fnt = tkfont.nametofont("TkDefaultFont")
-        fit = lambda text: fnt.measure(text) + 24          # sized from the font: fits at any display scaling
+        # sized from the font so it fits at any display scaling. (Plain Tk call on purpose:
+        # tkinter.font isn't inside older exes, and updates run in those - see check_old_exe.py)
+        list_font = ttk.Style().lookup("Treeview", "font") or "TkDefaultFont"
+        fit = lambda text: int(self.root.tk.call("font", "measure", list_font, text)) + 24
         self.tree.column("title", width=fit("x" * 34))
         self.tree.column("length", width=fit("⚠ 10.0 s"), minwidth=fit("10.0 s"), stretch=False, anchor="center")
         self.tree.column("date", width=fit("Yesterday 00:00"), minwidth=fit("00 Mmm 00:00"), stretch=False,
@@ -1979,6 +1977,9 @@ CHANGELOG = {
             "   and warns if Soundpad already uses that key (its sound hotkeys or its own\n"
             "   Stop / Play... hotkeys). Clashing keys show ⚠ Soundpad in the list\n"
             "• New clips never get a hotkey that Soundpad already uses",
+    "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
+              "• If an update ever fails to start again, the app now goes back to the\n"
+              "   version built into it by itself instead of crashing",
 }
 
 
@@ -2188,7 +2189,47 @@ def main():
         else:
             messagebox.showinfo(APP_NAME, "Soundpad Recorder is already running.")
         raise SystemExit
-    App().run()
+    try:
+        app = App()
+    except Exception:
+        if not start_failed_fallback():
+            raise
+        return
+    app.run()
+
+
+def start_failed_fallback():
+    """An installed update crashed while starting (e.g. it needs something the .exe doesn't have).
+    Switch back to the version built into the .exe and restart, so the app is never stuck -
+    its yellow bar then offers the next update. Returns False if this isn't an installed update."""
+    import traceback
+    here = os.path.normcase(os.path.abspath(globals().get("__file__", "")))
+    if not getattr(sys, "frozen", False) or not here.startswith(os.path.normcase(os.path.abspath(UPDATE_DIR))):
+        return False
+    try:
+        with open(os.path.join(DATA_DIR, "crash.log"), "a", encoding="utf-8") as f:
+            f.write(f"\n--- {datetime.now()}  update v{VERSION} failed to start\n{traceback.format_exc()}")
+        ver_file = os.path.join(UPDATE_DIR, "version.txt")
+        os.replace(ver_file, ver_file + ".failed")          # launcher now runs the built-in version
+    except Exception:
+        return False
+    try:
+        if tk._default_root is not None:          # the half-built window of the failed start
+            tk._default_root.destroy()
+    except Exception:
+        pass
+    try:
+        r = tk.Tk()
+        r.withdraw()
+        messagebox.showwarning(APP_NAME, f"Update v{VERSION} couldn't start on this copy of the app, so "
+                               "Soundpad Recorder is going back to the version built into it.\n\n"
+                               "Your clips and settings are fine. The yellow bar will offer a fixed "
+                               "update as soon as there is one.")
+        r.destroy()
+    except Exception:
+        pass
+    spawn_fresh_copy()
+    return True
 
 
 
