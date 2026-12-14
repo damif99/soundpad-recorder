@@ -31,7 +31,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.9.1"        # bump this before running make_update.py
+VERSION = "1.9.2"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -349,6 +349,7 @@ class App:
         self.ui_q = queue.Queue()
         self.hotkey_handles = []
         self.buffer = None
+        self._closing = False
 
         try:  # own taskbar identity, so Windows shows our icon rather than Python's
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SoundpadRecorder.App")
@@ -396,6 +397,7 @@ class App:
         self.root.after(900, self.announce_updates)
         threading.Thread(target=cleanup_stale_temp_dirs, daemon=True).start()
         self.root.after(20000, self.watch_runtime)
+        self.start_freeze_watchdog()
         if "--tray" in sys.argv:              # restarted itself while hidden in the tray: stay hidden
             self.root.after(500, lambda: self.root.withdraw() if self.tray and self.tray.working else None)
         if self.st.get("auto_update_check", True) and getattr(sys, "frozen", False):
@@ -497,9 +499,52 @@ class App:
     def self_restart(self):
         hidden = self.root.state() == "withdrawn"
         self.quit()
-        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
-        env.pop("SPR_UPDATED", None)
-        subprocess.Popen([sys.executable, "--restart"] + (["--tray"] if hidden else []), close_fds=True, env=env)
+        spawn_fresh_copy(hidden)
+
+    def start_freeze_watchdog(self):
+        """If the window stops responding for about a minute, write where every thread was stuck
+        to hang.log and restart the app, so hotkeys come back without killing it by hand.
+        A message box being open does NOT count: the window still answers then."""
+        if not getattr(sys, "frozen", False) and not os.environ.get("SPR_TEST_WATCHDOG"):
+            return
+        import faulthandler
+        try:
+            _u32.GetParent.argtypes, _u32.GetParent.restype = [c_void_p], c_void_p
+            _u32.SendMessageTimeoutW.argtypes = [c_void_p, c_uint, c_size_t, c_ssize_t, c_uint, c_uint,
+                                                 POINTER(c_size_t)]
+            _u32.SendMessageTimeoutW.restype = c_ssize_t
+            _u32.IsWindowVisible.argtypes = [c_void_p]
+            hwnd = _u32.GetParent(c_void_p(self.root.winfo_id()))
+            log = open(HANG_LOG, "a", encoding="utf-8")
+        except Exception as e:
+            print("no freeze watchdog:", e)
+            return
+        self._hang_log = log
+        every = float(os.environ.get("SPR_TEST_WATCHDOG") or 5)
+
+        def loop():
+            misses = 0
+            while not self._closing:
+                # last resort, runs without Python: if even this thread freezes, dump stacks anyway
+                faulthandler.dump_traceback_later(24 * every, repeat=False, file=log)
+                time.sleep(every)
+                res = c_size_t()
+                ok = _u32.SendMessageTimeoutW(hwnd, 0, 0, 0, 0x2, int(2000 * every), byref(res))  # WM_NULL
+                misses = 0 if ok or self._closing else misses + 1
+                if misses >= 12:
+                    try:
+                        log.write(f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S}  v{VERSION}: window not responding "
+                                  f"for about a minute - restarting. Where each thread was:\n")
+                        log.flush()
+                        faulthandler.dump_traceback(file=log, all_threads=True)
+                        log.flush()
+                    except Exception:
+                        pass
+                    if getattr(sys, "frozen", False):
+                        spawn_fresh_copy(not _u32.IsWindowVisible(hwnd))
+                    os._exit(3)
+            faulthandler.cancel_dump_traceback_later()
+        threading.Thread(target=loop, daemon=True, name="freeze-watchdog").start()
 
     def show_update_banner(self, ver, url, page):
         import webbrowser
@@ -1596,6 +1641,7 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def quit(self):
+        self._closing = True
         if self.tray:
             self.tray.close()
         try:
@@ -1656,6 +1702,9 @@ CHANGELOG = {
     "1.9.1": "• Fixed \"Couldn't check for updates ... base_library.zip\": if Windows deletes the\n"
              "   app's temporary files while it's running, it now restarts itself automatically\n"
              "• The leftover-file cleanup never touches a copy that's still running",
+    "1.9.2": "• If the window ever freezes, the app restarts itself after about a minute\n"
+             "   (so your hotkeys come back) and saves a note of what went wrong in hang.log\n"
+             "• Cleans up old broken temp folders left by earlier versions (~40 MB each)",
 }
 
 
@@ -1906,7 +1955,7 @@ def write_wav16(path, audio, rate):
 
 def cleanup_stale_temp_dirs():
     """Remove leftover _MEI* folders from earlier runs of *this* app (each is ~40 MB).
-    Only touches folders that contain our audio library + icon, aren't the current run's,
+    Only touches folders that contain our audio library, aren't the current run's,
     and are over a minute old. Folders still in use simply fail to delete and are skipped."""
     if not getattr(sys, "frozen", False):
         return 0
@@ -1920,7 +1969,7 @@ def cleanup_stale_temp_dirs():
         try:
             if os.path.normcase(os.path.abspath(d)) == me or not os.path.isdir(d):
                 continue
-            ours = os.path.exists(os.path.join(d, "icon.ico")) and glob.glob(os.path.join(d, "_portaudiowpatch*"))
+            ours = glob.glob(os.path.join(d, "_portaudiowpatch*"))      # our audio library is in it
             if not ours or time.time() - os.path.getmtime(d) < 60:
                 continue
             # A running copy has its Python DLL loaded, so deleting it fails: then leave the
@@ -1936,6 +1985,16 @@ def cleanup_stale_temp_dirs():
         except Exception:
             pass
     return removed
+
+
+HANG_LOG = os.path.join(DATA_DIR, "hang.log")
+
+
+def spawn_fresh_copy(hidden=False):
+    """Start a new, independent copy of the app (it waits for this one to exit)."""
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    env.pop("SPR_UPDATED", None)
+    subprocess.Popen([sys.executable, "--restart"] + (["--tray"] if hidden else []), close_fds=True, env=env)
 
 
 def runtime_intact():
