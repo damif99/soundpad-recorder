@@ -45,6 +45,10 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 - *Save changes* overwrites the clip (its hotkey keeps working; the original is backed up and **↺ Restore original** puts it back). *Save as new clip* keeps the original.
 - Editor playback goes to your speakers only, not your mic.
 
+**List columns:** ★, name, **Length**, **Added** (when the clip was recorded / imported) and **Hotkey**. Click a header to sort, click again to flip (e.g. *Added ▼* = newest first). Clips shorter than 1 second show ⚠ so accidental ones are easy to spot.
+
+**Hotkey clashes:** when you set a hotkey, the app asks before taking it from another clip, and warns if Soundpad already uses that key (a sound's hotkey in Soundpad, or Soundpad's own Stop / Play / Random... hotkeys). Clip hotkeys that clash show *⚠ Soundpad* in the list, and new clips skip keys Soundpad uses.
+
 **Rename:** right-click → *Rename…* (or **F2**). Renames the file too and updates Soundpad.
 **Search:** type in the box above the list (**Ctrl+F**, Esc clears).
 **Import sound files:** drag mp3 / wav / m4a / flac / wma files (or a folder) onto the window, or click **Import audio…**. They get a hotkey like any clip. (.ogg needs Microsoft's free *Web Media Extensions*.)

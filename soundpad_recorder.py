@@ -15,6 +15,7 @@ import ctypes
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -31,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.11"        # bump this before running make_update.py
+VERSION = "1.12"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -355,6 +356,8 @@ class App:
         self.hotkey_handles = []
         self.buffer = None
         self._closing = False
+        self.meta = {}             # path -> (mtime, (seconds, added)) for the Length / Added columns
+        self.sp_keys = []          # [(label, {key ids})] hotkeys Soundpad itself uses
 
         try:  # own taskbar identity, so Windows shows our icon rather than Python's
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SoundpadRecorder.App")
@@ -368,7 +371,7 @@ class App:
             self.root.iconphoto(True, *self._icons)
         except Exception:
             pass
-        self.root.geometry("860x500")
+        self.root.geometry("940x520")
         self.root.minsize(580, 300)
         self.build_ui()
         dark_titlebar(self.root)
@@ -787,15 +790,24 @@ class App:
         ttk.Button(find, text="Import audio...", command=self.import_dialog).pack(side="right")
         self.root.bind("<Control-f>", lambda e: (self.search_entry.focus_set(), "break")[1])
 
-        cols = ("fav", "title", "hotkey")
+        cols = ("fav", "title", "length", "date", "hotkey")
         list_fr = ttk.Frame(self.root)
         list_fr.pack(fill="both", expand=True, padx=8, pady=8)
         self.tree = ttk.Treeview(list_fr, columns=cols, show="headings", height=10, selectmode="extended")
         for col in cols:
             self.tree.heading(col, command=lambda c=col: self.sort_by(c))
         self.tree.column("fav", width=44, minwidth=44, stretch=False, anchor="center")
-        self.tree.column("title", width=380)
-        self.tree.column("hotkey", width=140, anchor="center")
+        from tkinter import font as tkfont
+        try:
+            fnt = tkfont.Font(font=ttk.Style().lookup("Treeview", "font") or "TkDefaultFont")
+        except Exception:
+            fnt = tkfont.nametofont("TkDefaultFont")
+        fit = lambda text: fnt.measure(text) + 24          # sized from the font: fits at any display scaling
+        self.tree.column("title", width=fit("x" * 34))
+        self.tree.column("length", width=fit("⚠ 10.0 s"), minwidth=fit("10.0 s"), stretch=False, anchor="center")
+        self.tree.column("date", width=fit("Yesterday 00:00"), minwidth=fit("00 Mmm 00:00"), stretch=False,
+                         anchor="center")
+        self.tree.column("hotkey", width=fit("ctrl+alt+0  ⚠ Soundpad"), anchor="center")
         self.tree.tag_configure("fav", foreground=C["banner_fg"])
         self.update_headings()
 
@@ -889,7 +901,7 @@ class App:
         elif favs:
             txt = "★ Favorite - unfavorite it to delete"
         else:
-            txt = "Tip: right-click a clip to edit / rename · drag sound files onto the window to import"
+            txt = "Tip: right-click a clip for more · drag sound files here to import"
         self.sel_lbl.config(text=txt)
 
     # --------------------------------------------------------- favorites
@@ -905,7 +917,7 @@ class App:
         self.update_selection_ui()
 
     # ------------------------------------------------------------ sorting
-    SORT_LABELS = {"fav": "★", "title": "Recorded clip", "hotkey": "Hotkey"}
+    SORT_LABELS = {"fav": "★", "title": "Recorded clip", "length": "Length", "date": "Added", "hotkey": "Hotkey"}
 
     def sort_by(self, col):
         if self.st.get("sort_col") == col:
@@ -932,7 +944,35 @@ class App:
             return lambda c: (pool.get(c.get("hotkey"), len(pool)), c.get("hotkey") or "")
         if col == "fav":   # ▲ = favorites first, ▼ = favorites last (names A-Z within each)
             return lambda c: not c.get("fav")
+        if col == "length":
+            return lambda c: self.clip_info(c)[0]
+        if col == "date":  # ▲ = oldest first, ▼ = newest first
+            return lambda c: self.clip_info(c)[1]
         return None
+
+    def clip_info(self, clip):
+        """(seconds, added timestamp) read from the file, cached until the file changes."""
+        path = clip["path"]
+        try:
+            stt = os.stat(path)
+        except OSError:
+            return (-1.0, 0.0)
+        hit = self.meta.get(path)
+        if hit and hit[0] == stt.st_mtime:
+            return hit[1]
+        try:
+            with wave.open(path, "rb") as w:
+                secs = w.getnframes() / float(w.getframerate())
+        except Exception:
+            secs = -1.0
+        info = (secs, stt.st_ctime)          # ctime on Windows = when the file was created
+        self.meta[path] = (stt.st_mtime, info)
+        return info
+
+    def sp_clash(self, combo):
+        """Soundpad hotkeys that are the same key as combo (labels), from the last check."""
+        k = combo_id(combo) if combo else None
+        return [label for label, keys in self.sp_keys if k in keys] if k else []
 
     def update_keys_label(self):
         s = self.st
@@ -968,8 +1008,13 @@ class App:
                 order.sort(key=lambda i: not self.st["clips"][i].get("hotkey"))
         for i in order:
             c = self.st["clips"][i]
+            secs, added = self.clip_info(c)
+            length = "?" if secs < 0 else (f"⚠ {secs:.1f} s" if secs < 1.0 else fmt_secs(secs))
+            hk = c.get("hotkey") or "-"
+            if c.get("hotkey") and self.sp_clash(c["hotkey"]):
+                hk += "  ⚠ Soundpad"
             self.tree.insert("", "end", iid=str(i), tags=("fav",) if c.get("fav") else (),
-                             values=("★" if c.get("fav") else "☆", c["title"], c.get("hotkey") or "-"))
+                             values=("★" if c.get("fav") else "☆", c["title"], length, fmt_added(added), hk))
         if keep:
             still = [k for k in keep if self.tree.exists(k)]
             if still:
@@ -1047,8 +1092,19 @@ class App:
 
     def check_soundpad(self):
         def work():
-            ok = self.sp.alive()
+            try:
+                xml = self.sp.send("GetSoundlist()", retries=1)
+                ok = True
+            except Exception:
+                xml, ok = "", False
             self.ui_q.put(("sp", "Soundpad: connected ✓" if ok else "Soundpad: NOT running ✗"))
+            try:
+                keys = soundpad_hotkeys(xml) if ok else self.sp_keys
+                if keys != self.sp_keys:
+                    self.sp_keys = keys
+                    self.ui_q.put(("refresh",))
+            except Exception as e:
+                print("soundpad hotkeys:", e)
         threading.Thread(target=work, daemon=True).start()
         self.root.after(5000, self.check_soundpad)
 
@@ -1092,7 +1148,7 @@ class App:
         used = {c.get("hotkey") for c in self.st["clips"]}
         used |= {self.st[k] for k, _ in self.BASE_KEYS}
         for k in self.st["hotkey_pool"]:
-            if k not in used:
+            if k not in used and not self.sp_clash(k):
                 return k
         return None
 
@@ -1217,12 +1273,23 @@ class App:
                     messagebox.showwarning("Set hotkey", f"{keyname(combo)} is already used for "
                                            f"\"{base}\".\nPick another key, or change it in Settings.")
                 else:
-                    for c in self.st["clips"]:
-                        if c.get("hotkey") == combo:
-                            c["hotkey"] = None
-                    self.st["clips"][i]["hotkey"] = combo
-                    save_state(self.st)
-                    self.refresh_list()
+                    me = self.st["clips"][i]
+                    other = next((c for c in self.st["clips"] if c is not me and same_key(c.get("hotkey"), combo)), None)
+                    clash = self.sp_clash(combo)
+                    ok = True
+                    if other:
+                        ok = messagebox.askyesno("Set hotkey", f"{keyname(combo)} already plays \"{other['title']}\".\n\n"
+                                                 "Move it to this clip? (That one will have no hotkey.)")
+                    if ok and clash:
+                        ok = messagebox.askyesno("Set hotkey", f"Soundpad also uses {keyname(combo)}:\n\n  "
+                                                 + "\n  ".join(clash[:5]) + "\n\nPressing it will do both. "
+                                                 "Use it anyway?")
+                    if ok:
+                        if other:
+                            other["hotkey"] = None
+                        me["hotkey"] = combo
+                        save_state(self.st)
+                        self.refresh_list()
             self.register_hotkeys()
         self.capture_combo(apply)
 
@@ -1403,10 +1470,15 @@ class App:
                 pending[other] = ""
                 messagebox.showinfo("Settings", f"{keyname(combo)} was used for "
                                     f"\"{label}\" - that one is now OFF.", parent=win)
-            clip = next((c for c in self.st["clips"] if c.get("hotkey") == combo), None)
+            clip = next((c for c in self.st["clips"] if same_key(c.get("hotkey"), combo)), None)
             if clip and not messagebox.askyesno(
                     "Settings", f"{keyname(combo)} already plays \"{clip['title']}\".\n\n"
                     "Use it here instead? (That clip will lose its hotkey.)", parent=win):
+                return
+            clash = self.sp_clash(combo)
+            if clash and not messagebox.askyesno(
+                    "Settings", f"Soundpad also uses {keyname(combo)}:\n\n  " + "\n  ".join(clash[:5])
+                    + "\n\nPressing it will do both. Use it anyway?", parent=win):
                 return
             pending[k] = combo
 
@@ -1725,6 +1797,124 @@ class App:
 UPDATE_DIR = os.path.join(DATA_DIR, "app")
 
 
+def fmt_secs(secs):
+    return f"{secs:.1f} s" if secs < 60 else f"{int(secs // 60)}:{int(secs % 60):02d}"
+
+
+def fmt_added(ts):
+    if not ts:
+        return "-"
+    d = datetime.fromtimestamp(ts)
+    now = datetime.now()
+    if d.date() == now.date():
+        return d.strftime("Today %H:%M")
+    if (now.date() - d.date()).days == 1:
+        return d.strftime("Yesterday %H:%M")
+    return d.strftime("%d %b %H:%M") if d.year == now.year else d.strftime("%d %b %Y")
+
+
+# ---- hotkey identity: "ctrl+alt+1" and Soundpad's (modifier bits, virtual key) -> comparable ids
+_MOD_NAMES = {"ctrl": "ctrl", "control": "ctrl", "left ctrl": "ctrl", "right ctrl": "ctrl",
+              "alt": "alt", "left alt": "alt", "right alt": "alt", "alt gr": "alt",
+              "shift": "shift", "left shift": "shift", "right shift": "shift",
+              "windows": "win", "left windows": "win", "right windows": "win", "win": "win"}
+_VK_NAMES = {"space": 0x20, "enter": 0x0D, "tab": 0x09, "esc": 0x1B, "backspace": 0x08, "insert": 0x2D,
+             "delete": 0x2E, "home": 0x24, "end": 0x23, "page up": 0x21, "page down": 0x22, "up": 0x26,
+             "down": 0x28, "left": 0x25, "right": 0x27, "caps lock": 0x14, "print screen": 0x2C,
+             "scroll lock": 0x91, "pause": 0x13, "num lock": 0x90, "plus": 0xBB}
+
+
+def _vk_of(name):
+    if name in _VK_NAMES:
+        return _VK_NAMES[name]
+    m = re.fullmatch(r"num (\d)", name)
+    if m:
+        return 0x60 + int(m.group(1))                                  # number pad digits
+    m = re.fullmatch(r"f(\d{1,2})", name)
+    if m and 1 <= int(m.group(1)) <= 24:
+        return 0x6F + int(m.group(1))
+    if len(name) == 1:
+        if name.isascii() and name.isalnum():
+            return ord(name.upper())
+        r = ctypes.windll.user32.VkKeyScanW(ord(name)) & 0xFFFF
+        return None if r == 0xFFFF else r & 0xFF
+    try:
+        sc = keyboard.key_to_scan_codes(name)[0]
+        return ctypes.windll.user32.MapVirtualKeyW(sc, 1) or None      # MAPVK_VSC_TO_VK
+    except Exception:
+        return None
+
+
+def combo_id(combo):
+    """'ctrl+alt+1' -> (frozenset({'ctrl','alt'}), 0x31). None if it can't be worked out."""
+    if not combo:
+        return None
+    c = combo.lower().strip()
+    parts = (c[:-2].split("+") + ["+"]) if c.endswith("++") else (["+"] if c == "+" else c.split("+"))
+    mods, keys = set(), []
+    for part in (p.strip() for p in parts):
+        if part in _MOD_NAMES:
+            mods.add(_MOD_NAMES[part])
+        elif part:
+            keys.append(part)
+    if len(keys) != 1:
+        return None
+    vk = _vk_of(keys[0])
+    return (frozenset(mods), vk) if vk else None
+
+
+def same_key(a, b):
+    if not a or not b:
+        return False
+    ia, ib = combo_id(a), combo_id(b)
+    return a == b if ia is None or ib is None else ia == ib
+
+
+def _sp_ids(bits, vk):
+    """Soundpad's modifier bits: Ctrl = 2, Win = 8; Alt/Shift are 1/4 in one order or the other
+    depending on how Windows was asked, so accept both readings (never miss a real clash)."""
+    out = set()
+    for alt_bit, shift_bit in ((1, 4), (4, 1)):
+        m = set()
+        if bits & 2:
+            m.add("ctrl")
+        if bits & 8:
+            m.add("win")
+        if bits & alt_bit:
+            m.add("alt")
+        if bits & shift_bit:
+            m.add("shift")
+        out.add((frozenset(m), vk))
+    return out
+
+
+def soundpad_hotkeys(soundlist_xml):
+    """[(label, ids)] for every hotkey Soundpad uses: per-sound ones + its global ones."""
+    found = []
+    for tag in re.findall(r"<Sound\s[^>]*>", soundlist_xml or ""):
+        a = dict(re.findall(r'(\w+)="([^"]*)"', tag))
+        vk = int(a.get("hotkeyKey") or 0)
+        if vk:
+            found.append((f"Soundpad sound \"{a.get('title', '?')}\"", _sp_ids(int(a.get("hotkeyKeyModifiers") or 0), vk)))
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Leppsoft\Soundpad\MainFrame") as k:
+            vals, i = {}, 0
+            while True:
+                try:
+                    n, v, _ = winreg.EnumValue(k, i)
+                except OSError:
+                    break
+                vals[n], i = v, i + 1
+        for n, v in vals.items():
+            if n.endswith("Key") and isinstance(v, int) and v:
+                words = re.sub(r"([A-Z0-9])", r" \1", n[:-3]).strip().lower()
+                found.append((f"Soundpad's \"{words.capitalize()}\" hotkey", _sp_ids(int(vals.get(n + "Modifiers") or 0), v)))
+    except OSError:
+        pass
+    return found
+
+
 def keyname(k):
     return k.upper() if k else "OFF"
 
@@ -1783,6 +1973,12 @@ CHANGELOG = {
             "   Movie trailer, Robot, Dalek, Ghost, Nightcore, Vaporwave, Slow-mo,\n"
             "   Megaphone, Drive-thru speaker, Underwater, Neighbour's party,\n"
             "   Deep fried, Stutter - 30 presets in all, grouped by type",
+    "1.12": "• New Length and Added columns - click a header to sort\n"
+            "   (e.g. Added ▼ = newest first). Clips under 1 second show ⚠\n"
+            "• Hotkey clash warnings: the app asks before taking a key from another clip,\n"
+            "   and warns if Soundpad already uses that key (its sound hotkeys or its own\n"
+            "   Stop / Play... hotkeys). Clashing keys show ⚠ Soundpad in the list\n"
+            "• New clips never get a hotkey that Soundpad already uses",
 }
 
 
