@@ -53,6 +53,12 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 
 **Tray:** closing the window keeps the app running in the tray (by the clock) so hotkeys keep working. Click the icon to open it; right-click → *Quit* to close it fully. Opening the app again also brings the window back. Can be turned off in Settings.
 
+**Saved-clip pop-up + sound:** every time a clip is saved you hear a short chime and a small box in the bottom-right corner shows its name and hotkey (it never steals focus from your game). If nothing was recorded you get a lower sound and "Nothing saved". Each can be turned off in Settings. The chime is automatically kept out of your next clips.
+
+**Start with Windows** (Settings, off by default): the app starts hidden in the tray when you log in, so hotkeys are always ready.
+
+**Delete** moves the .wav to the Recycle Bin. To get one back: restore it from the Recycle Bin, then drag it onto the app.
+
 **Auto-level new clips** (Settings, off by default) makes every new recording/import about the same loudness.
 
 ## Desktop shortcut

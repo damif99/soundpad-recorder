@@ -31,7 +31,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.9.2"        # bump this before running make_update.py
+VERSION = "1.10"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -65,6 +65,8 @@ DEFAULTS = {
     "rec_source": "all",             # "all" | "only" (one app) | "except" (all but one app)
     "rec_app": "",                   # e.g. "Discord.exe"
     "close_to_tray": True,           # X hides to the tray; hotkeys keep working
+    "notify_popup": True,            # small "Clip saved - hotkey ..." box in the corner
+    "notify_sound": True,            # short chime when a clip is saved
     "play_on_mic": True,             # send to Soundpad's mic output (others hear it)
     "play_on_speakers": True,        # also hear it yourself
     "hotkey_pool": [f"ctrl+alt+{k}" for k in "1234567890qwertyuiopasdfghjklzxcvbnm"],
@@ -196,6 +198,7 @@ class ReplayBuffer:
         self.proc = None                    # ProcessCapture when recording one app / all but one
         self.target_pid = None
         self.waiting = False                # "only" mode, app not running yet
+        self.mute_until = 0.0               # drop audio until then (our own chime)
         self.pa = None
         self.stream = None
         self.dev_name = None
@@ -222,6 +225,8 @@ class ReplayBuffer:
 
     def _push(self, data):
         now = time.monotonic()
+        if now < self.mute_until:            # our own "saved" chime: keep it out of future clips
+            data = bytes(len(data))
         with self.lock:
             if self.manual is not None:
                 self.manual.append(data)
@@ -371,7 +376,8 @@ class App:
         # All WASAPI work happens on one thread that has COM initialised,
         # otherwise PortAudio fails with "-9999 Unanticipated host error".
         self.audio_q = queue.Queue()
-        threading.Thread(target=self.audio_worker, daemon=True).start()
+        self.audio_thread = threading.Thread(target=self.audio_worker, daemon=True)
+        self.audio_thread.start()
 
         self.register_hotkeys()
         self.refresh_list()
@@ -398,6 +404,12 @@ class App:
         threading.Thread(target=cleanup_stale_temp_dirs, daemon=True).start()
         self.root.after(20000, self.watch_runtime)
         self.start_freeze_watchdog()
+        self.toast = SavedToast(self.root)
+        try:
+            if getattr(sys, "frozen", False) and get_autostart() not in (None, autostart_command()):
+                set_autostart(True)                     # the exe was moved: point Windows at the new place
+        except Exception:
+            pass
         if "--tray" in sys.argv:              # restarted itself while hidden in the tray: stay hidden
             self.root.after(500, lambda: self.root.withdraw() if self.tray and self.tray.working else None)
         if self.st.get("auto_update_check", True) and getattr(sys, "frozen", False):
@@ -701,8 +713,11 @@ class App:
             except queue.Empty:
                 job = False
             if job is None:
-                self.buffer.close()
-                self.audio_q.task_done()
+                try:
+                    if self.buffer:
+                        self.buffer.close()
+                finally:
+                    self.audio_q.task_done()
                 break
             if job:
                 try:
@@ -1004,6 +1019,8 @@ class App:
                     self.import_files(msg[1])
                 elif kind == "show":
                     self.show_window()
+                elif kind == "notify":
+                    self.notify(*msg[1:])
                 elif kind == "quit":
                     self.quit()
                     return                      # app is closing
@@ -1110,6 +1127,7 @@ class App:
             audio = buf.trim(audio, buf.rate)
         if len(audio) < buf.rate * 0.2:
             self.set_status(empty_msg, "orange")
+            self.ui_q.put(("notify", False, empty_msg, None, True))
             return
         if self.st.get("auto_normalize"):
             audio = normalize_peak(audio)
@@ -1118,7 +1136,29 @@ class App:
         title = f"{prefix} {stamp}"
         path = os.path.join(self.st["save_dir"], title + ".wav")
         buf.write_wav(audio, path)
-        self.register_new_clip(path, title, len(audio) / buf.rate)
+        secs = len(audio) / buf.rate
+        hotkey, sp_ok = self.register_new_clip(path, title, secs)
+        self.ui_q.put(("notify", True, f"{title}  ({secs:.1f}s)", hotkey, sp_ok))
+
+    def notify(self, ok, text, hotkey=None, sp_ok=True):
+        """Clip saved (or nothing to save): chime + corner pop-up, each optional in Settings."""
+        if self.st.get("notify_sound", True):
+            if self.buffer:
+                self.buffer.mute_until = time.monotonic() + CHIME_SECONDS + 0.35
+            play_chime(ok)
+        if not self.st.get("notify_popup", True):
+            return
+        try:
+            if self.root.state() != "withdrawn" and self.root.focus_displayof() is not None:
+                return                     # the app window is in front: its status line says it already
+        except Exception:
+            pass
+        if ok:
+            key = f"Hotkey:  {keyname(hotkey)}" if hotkey else "No free hotkey - set one in the app"
+            extra = "" if sp_ok else "Soundpad isn't open - it'll be added when you play it"
+            self.toast.show("✓  Clip saved", text, key, extra, C["green"])
+        else:
+            self.toast.show("Nothing saved", text, "", "", C["orange"])
 
     def register_new_clip(self, path, title, secs):
         """Add a saved .wav to the list + Soundpad and give it the next free hotkey.
@@ -1131,9 +1171,12 @@ class App:
         try:
             self.sp.add(path)
             self.set_status(f"Saved {secs:.1f}s → Soundpad  [{(hotkey or 'no hotkey').upper()}]", "green")
+            sp_ok = True
         except Exception as e:
             self.set_status("Saved, but Soundpad not reachable - will add on first play", "orange")
             print(e)
+            sp_ok = False
+        return hotkey, sp_ok
 
     # ----------------------------------------------------------- playing
     def play_path(self, path):
@@ -1243,7 +1286,7 @@ class App:
             more = f"\n  ...and {len(clips) - 8} more" if len(clips) > 8 else ""
             question = f"Delete these {len(clips)} clips?\n\n{names}{more}"
         if not messagebox.askyesno("Delete", question + "\n\nThey'll be removed from Soundpad "
-                                   "and the .wav files deleted." + note):
+                                   "and the .wav files moved to the Recycle Bin." + note):
             return
         # drop from our list right away; Soundpad + file cleanup in background
         for c in clips:
@@ -1262,8 +1305,8 @@ class App:
                 except Exception:
                     sp_left.append(c["title"])
                 try:
-                    if os.path.exists(c["path"]):
-                        os.remove(c["path"])
+                    if os.path.exists(c["path"]) and not move_to_recycle_bin(c["path"]):
+                        file_errs.append(c["title"])
                 except Exception:
                     file_errs.append(c["title"])
                 try:                          # trim backup, if the clip was edited
@@ -1277,7 +1320,7 @@ class App:
             elif sp_left:
                 self.set_status(f"Deleted {what} - remove {len(sp_left)} from Soundpad by hand", "orange")
             else:
-                self.set_status(f"Deleted {what}", "black")
+                self.set_status(f"Deleted {what} (it's in the Recycle Bin if you need it back)", "black")
         threading.Thread(target=work, daemon=True).start()
 
     BASE_KEYS = [("clip_a_key", "Save last clip A"),
@@ -1462,6 +1505,12 @@ class App:
             self.st["auto_update_check"] = auto_upd.get()
             self.st["close_to_tray"] = to_tray.get()
             self.st["auto_normalize"] = auto_norm.get()
+            self.st["notify_popup"], self.st["notify_sound"] = pop.get(), snd.get()
+            if getattr(sys, "frozen", False) and boot.get() != (get_autostart() is not None):
+                try:
+                    set_autostart(boot.get())
+                except Exception as e:
+                    messagebox.showerror(APP_NAME, f"Couldn't change Start with Windows:\n{e}", parent=win)
             app_name = app_var.get().strip()
             if app_name and not app_name.lower().endswith(".exe"):
                 app_name += ".exe"
@@ -1479,6 +1528,16 @@ class App:
         auto_upd = tk.BooleanVar(value=self.st.get("auto_update_check", True))
         to_tray = tk.BooleanVar(value=self.st.get("close_to_tray", True))
         auto_norm = tk.BooleanVar(value=self.st.get("auto_normalize", False))
+        pop = tk.BooleanVar(value=self.st.get("notify_popup", True))
+        snd = tk.BooleanVar(value=self.st.get("notify_sound", True))
+        boot = tk.BooleanVar(value=get_autostart() is not None)
+        ttk.Checkbutton(opts, text="Pop-up in the corner when a clip is saved (shows its hotkey)",
+                        variable=pop).pack(anchor="w", pady=1)
+        ttk.Checkbutton(opts, text="Play a short sound when a clip is saved", variable=snd).pack(anchor="w", pady=1)
+        boot_cb = ttk.Checkbutton(opts, text="Start with Windows (hidden in the tray, hotkeys ready)", variable=boot)
+        boot_cb.pack(anchor="w", pady=1)
+        if not getattr(sys, "frozen", False):
+            boot_cb.state(["disabled"])
         for text, var in (("Closing the window keeps the app running in the tray (hotkeys keep working)", to_tray),
                           ("Auto-level new clips (makes quiet and loud recordings about the same volume)", auto_norm),
                           ("Check GitHub for updates when the app starts", auto_upd)):
@@ -1646,8 +1705,16 @@ class App:
             self.tray.close()
         try:
             keyboard.unhook_all()
+        except Exception:
+            pass
+        try:
+            # let the audio thread close its stream, but never wait forever (if it died or
+            # is stuck, the window would freeze for good)
             self.audio_q.put(None)
-            self.audio_q.join()
+            end = time.monotonic() + 3
+            while (self.audio_q.unfinished_tasks and time.monotonic() < end
+                   and getattr(self, "audio_thread", None) and self.audio_thread.is_alive()):
+                time.sleep(0.05)
         finally:
             self.root.destroy()
 
@@ -1705,6 +1772,11 @@ CHANGELOG = {
     "1.9.2": "• If the window ever freezes, the app restarts itself after about a minute\n"
              "   (so your hotkeys come back) and saves a note of what went wrong in hang.log\n"
              "• Cleans up old broken temp folders left by earlier versions (~40 MB each)",
+    "1.10": "• When a clip is saved you get a short sound + a small pop-up in the corner\n"
+            "   showing its name and hotkey (handy in-game). Turn either off in Settings\n"
+            "• The sound is kept out of your next clips automatically\n"
+            "• Settings → Start with Windows: the app starts hidden in the tray, hotkeys ready\n"
+            "• Deleted clips now go to the Recycle Bin instead of being gone for good",
 }
 
 
@@ -3335,6 +3407,161 @@ def enable_file_drop(tk_window, on_files):
     old = _u32.SetWindowLongPtrW(hwnd, -4, ctypes.cast(cb, c_void_p))   # GWLP_WNDPROC
     _sh32.DragAcceptFiles(hwnd, 1)
     return hwnd
+
+
+# ---------------------------------------------------- saved notification / autostart / recycle
+CHIME_SECONDS = 0.22
+_chimes = {}
+
+
+def _chime_wav(ok):
+    rate = 44100
+    notes = [(988, 0.07), (1319, 0.15)] if ok else [(330, 0.09), (262, 0.13)]
+    parts = []
+    for f, d in notes:
+        t = np.arange(int(rate * d)) / rate
+        env = np.minimum(1, t / 0.005) * np.exp(-t * 18)
+        parts.append(np.sin(2 * np.pi * f * t) * env)
+    audio = (np.concatenate(parts) * 0.22 * 32767).astype("<i2")
+    data = audio.tobytes()
+    head = (b"RIFF" + (36 + len(data)).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little")
+            + (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + rate.to_bytes(4, "little")
+            + (rate * 2).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+            + b"data" + len(data).to_bytes(4, "little"))
+    return ctypes.create_string_buffer(head + data)
+
+
+def play_chime(ok=True):
+    """Short two-note chime (rising = saved, falling = nothing saved). Never blocks."""
+    try:
+        if ok not in _chimes:
+            _chimes[ok] = _chime_wav(ok)          # kept alive: Windows plays it asynchronously
+        ctypes.windll.winmm.PlaySoundW(ctypes.cast(_chimes[ok], ctypes.c_wchar_p), None,
+                                       0x0004 | 0x0001 | 0x0002)      # SND_MEMORY | SND_ASYNC | SND_NODEFAULT
+    except Exception as e:
+        print("chime failed:", e)
+
+
+class SavedToast:
+    """Little always-on-top box in the bottom-right corner. It never takes focus from the game
+    and clicks go straight through it. Hides itself after a few seconds."""
+
+    SECONDS = 3.5
+
+    def __init__(self, root):
+        self.root, self.win, self.job = root, None, None
+
+    def _build(self):
+        w = self.win = tk.Toplevel(self.root)
+        w.withdraw()
+        w.overrideredirect(True)
+        w.configure(bg=C["accent"])
+        inner = tk.Frame(w, bg=C["panel"], padx=16, pady=10)
+        inner.pack(padx=(4, 0), pady=0, fill="both", expand=True)       # red strip on the left
+        self.head = tk.Label(inner, bg=C["panel"], font=("Segoe UI", 12, "bold"), anchor="w")
+        self.head.pack(fill="x")
+        self.line = tk.Label(inner, bg=C["panel"], fg=C["fg"], font=("Segoe UI", 10), anchor="w")
+        self.line.pack(fill="x")
+        self.key = tk.Label(inner, bg=C["panel"], fg=C["accent_hi"], font=("Segoe UI", 13, "bold"), anchor="w")
+        self.key.pack(fill="x", pady=(2, 0))
+        self.extra = tk.Label(inner, bg=C["panel"], fg=C["orange"], font=("Segoe UI", 9), anchor="w")
+        self.extra.pack(fill="x")
+        w.update_idletasks()
+        self.hwnd = c_void_p(int(w.wm_frame(), 16))
+        _u32.GetWindowLongPtrW.restype, _u32.GetWindowLongPtrW.argtypes = c_ssize_t, [c_void_p, c_int]
+        _u32.SetWindowLongPtrW.argtypes = [c_void_p, c_int, c_void_p]
+        ex = _u32.GetWindowLongPtrW(self.hwnd, -20)                     # GWL_EXSTYLE
+        ex |= 0x08000000 | 0x80 | 0x8 | 0x20 | 0x80000                 # NOACTIVATE TOOLWINDOW TOPMOST TRANSPARENT LAYERED
+        _u32.SetWindowLongPtrW(self.hwnd, -20, c_void_p(ex))
+        _u32.SetLayeredWindowAttributes.argtypes = [c_void_p, c_uint32, c_ubyte, c_uint32]
+        _u32.SetLayeredWindowAttributes(self.hwnd, 0, 240, 2)          # LWA_ALPHA
+        _u32.SetWindowPos.argtypes = [c_void_p, c_void_p, c_int, c_int, c_int, c_int, c_uint]
+        _u32.ShowWindow.argtypes = [c_void_p, c_int]
+
+    def show(self, head, line, key, extra, color):
+        try:
+            if self.win is None:
+                self._build()
+            self.head.config(text=head, fg=color)
+            self.line.config(text=line)
+            for lbl, txt in ((self.key, key), (self.extra, extra)):
+                lbl.config(text=txt)
+                if txt:
+                    lbl.pack(fill="x")
+                else:
+                    lbl.pack_forget()
+            self.win.update_idletasks()
+            w = max(300, self.win.winfo_reqwidth())
+            h = self.win.winfo_reqheight()
+            area = _RECT()
+            _u32.SystemParametersInfoW(0x30, 0, byref(area), 0)          # SPI_GETWORKAREA (above the taskbar)
+            x, y = area.right - w - 16, area.bottom - h - 16
+            self.win.geometry(f"{w}x{h}+{x}+{y}")
+            self.win.update_idletasks()
+            _u32.ShowWindow(self.hwnd, 4)                               # SW_SHOWNOACTIVATE
+            _u32.SetWindowPos(self.hwnd, c_void_p(-1), x, y, w, h, 0x10 | 0x40)   # TOPMOST, NOACTIVATE|SHOW
+            self.win.update_idletasks()
+            if self.job:
+                self.root.after_cancel(self.job)
+            self.job = self.root.after(int(self.SECONDS * 1000), self.hide)
+        except Exception as e:
+            print("toast failed:", e)
+
+    def hide(self):
+        self.job = None
+        if self.win is not None:
+            _u32.ShowWindow(self.hwnd, 0)
+
+
+class _RECT(Structure):
+    _fields_ = [("left", c_long), ("top", c_long), ("right", c_long), ("bottom", c_long)]
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "Soundpad Recorder"
+
+
+def autostart_command():
+    return f'"{sys.executable}" --tray'
+
+
+def get_autostart():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return winreg.QueryValueEx(k, RUN_NAME)[0]
+    except OSError:
+        return None
+
+
+def set_autostart(on):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(k, RUN_NAME)
+            except FileNotFoundError:
+                pass
+
+
+class _SHFILEOPSTRUCTW(Structure):
+    _fields_ = [("hwnd", c_void_p), ("wFunc", c_uint), ("pFrom", c_void_p), ("pTo", c_void_p),
+                ("fFlags", c_ushort), ("fAnyOperationsAborted", c_int), ("hNameMappings", c_void_p),
+                ("lpszProgressTitle", c_wchar_p)]
+
+
+def move_to_recycle_bin(path):
+    """Send a file to the Recycle Bin (no dialogs). Returns True if it's gone from its folder."""
+    buf = ctypes.create_unicode_buffer(os.path.abspath(path) + "\0")   # list ends with two NULs
+    op = _SHFILEOPSTRUCTW()
+    op.wFunc = 3                                                        # FO_DELETE
+    op.pFrom = ctypes.cast(buf, c_void_p)
+    op.fFlags = 0x40 | 0x10 | 0x4 | 0x400                               # ALLOWUNDO NOCONFIRMATION SILENT NOERRORUI
+    _sh32.SHFileOperationW.argtypes = [POINTER(_SHFILEOPSTRUCTW)]
+    rc = _sh32.SHFileOperationW(byref(op))
+    return rc == 0 and not op.fAnyOperationsAborted and not os.path.exists(path)
 
 
 # ---------------------------------------------------------------- tray icon
