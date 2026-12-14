@@ -31,7 +31,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.10"        # bump this before running make_update.py
+VERSION = "1.11"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -1777,6 +1777,12 @@ CHANGELOG = {
             "• The sound is kept out of your next clips automatically\n"
             "• Settings → Start with Windows: the app starts hidden in the tray, hotkeys ready\n"
             "• Deleted clips now go to the Recycle Bin instead of being gone for good",
+    "1.11": "• New effects: Robot (with a Tone slider), Stutter (\"w-w-w-what\"),\n"
+            "   and Reverse result (tick both Reverse boxes for a ghostly swell)\n"
+            "• 18 new presets: Cave, Stadium announcer, Outer space, Helium, Giant,\n"
+            "   Movie trailer, Robot, Dalek, Ghost, Nightcore, Vaporwave, Slow-mo,\n"
+            "   Megaphone, Drive-thru speaker, Underwater, Neighbour's party,\n"
+            "   Deep fried, Stutter - 30 presets in all, grouped by type",
 }
 
 
@@ -2098,29 +2104,64 @@ EFFECT_DEFAULTS = {
     "bass_on": False, "bass": 12,             # dB
     "muffle_on": False, "muffle": 60,         # %
     "phone_on": False, "phone_grit": 30,      # %
+    "robot_on": False, "robot_tone": 50,      # Hz ring modulator (30 = Dalek)
+    "stutter_on": False, "stutter_reps": 3, "stutter_ms": 150,   # "w-w-w-what"
+    "reverse_end": False,                     # reverse the finished result (with "reverse": ghost swell)
 }
 
 EFFECT_PRESETS = {
-    "Cathedral": {"reverb_on": True, "reverb_size": 90, "reverb_mix": 55},
+    # rooms & places
     "Bathroom": {"reverb_on": True, "reverb_size": 15, "reverb_mix": 45},
+    "Cathedral": {"reverb_on": True, "reverb_size": 90, "reverb_mix": 55},
+    "Cave": {"reverb_on": True, "reverb_size": 75, "reverb_mix": 50, "echo_on": True, "echo_delay": 350, "echo_amount": 35},
     "Canyon echo": {"echo_on": True, "echo_delay": 450, "echo_amount": 60},
+    "Stadium announcer": {"reverb_on": True, "reverb_size": 80, "reverb_mix": 35, "echo_on": True, "echo_delay": 120,
+                          "echo_amount": 20, "bass_on": True, "bass": 6},
+    "Outer space": {"reverb_on": True, "reverb_size": 100, "reverb_mix": 70, "echo_on": True, "echo_delay": 600,
+                    "echo_amount": 70},
+    # voices
+    "Chipmunk": {"pitch_on": True, "pitch": 8},
+    "Helium": {"pitch_on": True, "pitch": 12},
     "Demon": {"pitch_on": True, "pitch": -7, "reverb_on": True, "reverb_size": 45, "reverb_mix": 25,
               "bass_on": True, "bass": 6},
-    "Chipmunk": {"pitch_on": True, "pitch": 8},
-    "Slowed + reverb": {"speed_on": True, "speed": 0.8, "reverb_on": True, "reverb_size": 65, "reverb_mix": 40},
+    "Giant": {"pitch_on": True, "pitch": -12, "bass_on": True, "bass": 10, "reverb_on": True, "reverb_size": 50,
+              "reverb_mix": 25},
+    "Movie trailer": {"pitch_on": True, "pitch": -4, "reverb_on": True, "reverb_size": 80, "reverb_mix": 40,
+                      "bass_on": True, "bass": 10},
+    "Robot": {"robot_on": True, "robot_tone": 50, "reverb_on": True, "reverb_size": 20, "reverb_mix": 15},
+    "Dalek": {"robot_on": True, "robot_tone": 30, "phone_on": True, "phone_grit": 20},
+    "Ghost": {"reverse": True, "reverse_end": True, "reverb_on": True, "reverb_size": 85, "reverb_mix": 65},
+    # speed
     "Sped up": {"speed_on": True, "speed": 1.35},
+    "Nightcore": {"speed_on": True, "speed": 1.25, "reverb_on": True, "reverb_size": 30, "reverb_mix": 15},
+    "Slowed + reverb": {"speed_on": True, "speed": 0.8, "reverb_on": True, "reverb_size": 65, "reverb_mix": 40},
+    "Vaporwave": {"speed_on": True, "speed": 0.75, "reverb_on": True, "reverb_size": 60, "reverb_mix": 45,
+                  "muffle_on": True, "muffle": 30},
+    "Slow-mo": {"speed_on": True, "speed": 0.5},
+    # radio & speakers
     "Phone call": {"phone_on": True, "phone_grit": 25},
     "Walkie-talkie": {"phone_on": True, "phone_grit": 75},
+    "Megaphone": {"phone_on": True, "phone_grit": 70, "echo_on": True, "echo_delay": 110, "echo_amount": 15},
+    "Drive-thru speaker": {"phone_on": True, "phone_grit": 100, "muffle_on": True, "muffle": 25},
+    # muffled
     "Next room": {"muffle_on": True, "muffle": 70, "reverb_on": True, "reverb_size": 30, "reverb_mix": 30},
+    "Underwater": {"muffle_on": True, "muffle": 85, "pitch_on": True, "pitch": -2, "reverb_on": True,
+                   "reverb_size": 30, "reverb_mix": 30},
+    "Neighbour's party": {"muffle_on": True, "muffle": 75, "bass_on": True, "bass": 18},
+    # loud (still volume-limited)
     "Bass boosted": {"bass_on": True, "bass": 18},
+    "Deep fried": {"bass_on": True, "bass": 24, "phone_on": True, "phone_grit": 100},
+    # fun
     "Reversed": {"reverse": True},
+    "Stutter": {"stutter_on": True, "stutter_reps": 3, "stutter_ms": 150},
 }
 
 
 def effects_active(e):
     return bool(e["reverse"] or (e["speed_on"] and e["speed"] != 1.0) or (e["pitch_on"] and e["pitch"] != 0)
                 or e["echo_on"] or e["reverb_on"] or (e["bass_on"] and e["bass"] > 0)
-                or (e["muffle_on"] and e["muffle"] > 0) or e["phone_on"])
+                or (e["muffle_on"] and e["muffle"] > 0) or e["phone_on"] or e["robot_on"]
+                or (e["stutter_on"] and e["stutter_reps"] > 0) or e["reverse_end"])
 
 
 def _fft_convolve(x, h, abort, block=1 << 16):
@@ -2272,6 +2313,29 @@ def fx_phone(x, rate, grit, abort):
     return np.repeat(y, x.shape[1], axis=1)
 
 
+def fx_robot(x, rate, tone):
+    """Ring modulator: multiplies the voice by a low sine wave -> metallic robot / Dalek voice."""
+    t = np.arange(len(x)) / rate
+    return x * (np.sin(2 * np.pi * tone * t).astype(np.float32)[:, None] * 1.4)
+
+
+def fx_stutter(x, rate, reps, ms):
+    """Repeat the first `ms` milliseconds `reps` extra times: "w-w-w-what"."""
+    n = min(len(x), max(1, int(rate * ms / 1000)))
+    chunk = x[:n].copy()
+    f = min(n, int(rate * 0.006))
+    if f > 1:
+        chunk[-f:] *= np.linspace(1, 0, f, dtype=np.float32)[:, None]    # no click between repeats
+    return np.concatenate([chunk] * int(reps) + [x])
+
+
+def stutter_frames(e, rate):
+    """How many frames the stutter adds in front (for the playhead)."""
+    if not (e["stutter_on"] and e["stutter_reps"] > 0):
+        return 0
+    return int(e["stutter_reps"]) * max(1, int(rate * e["stutter_ms"] / 1000))
+
+
 def apply_effects(audio, rate, e, abort=lambda: False):
     """audio: int16 (frames, ch). Returns int16 with every switched-on effect applied,
     peak-limited so the result never distorts (bass boost can't turn into ear-rape)."""
@@ -2290,6 +2354,10 @@ def apply_effects(audio, rate, e, abort=lambda: False):
         x = fx_pitch(x, rate, e["pitch"], abort)
     if e["speed_on"] and e["speed"] != 1.0:
         x = fx_speed(x, rate, e["speed"], abort)
+    if e["robot_on"]:
+        x = fx_robot(x, rate, e["robot_tone"])
+    if e["stutter_on"] and e["stutter_reps"] > 0:
+        x = fx_stutter(x, rate, e["stutter_reps"], e["stutter_ms"])
     if e["echo_on"]:
         x = fx_echo(x, rate, e["echo_delay"], e["echo_amount"])
     if e["reverb_on"]:
@@ -2298,6 +2366,8 @@ def apply_effects(audio, rate, e, abort=lambda: False):
     loud = np.nonzero(np.abs(x).max(axis=1) > 8)[0]
     if len(loud):
         x = x[:loud[-1] + 1 + int(rate * 0.05)]
+    if e["reverse_end"]:
+        x = x[::-1].copy()
     peak = float(np.abs(x).max()) if x.size else 0.0
     limit = 0.95 * 32767
     if peak > limit:
@@ -2597,11 +2667,7 @@ class ClipEditor:
     def move_head(self):
         pos, buf = self.player.pos, self.player.buf
         if pos is not None and buf is not None:       # playing the effects result: map back onto the clip
-            body = max(1.0, (self.end - self.start) / self.speed_factor)
-            frac = min(1.0, pos / body)
-            if self.efx["reverse"]:
-                frac = 1 - frac
-            f = self.start + frac * (self.end - self.start)
+            f = self.start + self.result_to_frac(pos, len(buf)) * (self.end - self.start)
         else:
             f = pos if pos is not None else self.cursor
         x = self.x_of(f)
@@ -2633,7 +2699,8 @@ class ClipEditor:
         box.columnconfigure(0, weight=1)
         ttk.Label(top, text="Preset").pack(side="left")
         self.preset_var = tk.StringVar()
-        cb = ttk.Combobox(top, textvariable=self.preset_var, values=list(EFFECT_PRESETS), state="readonly", width=16)
+        cb = ttk.Combobox(top, textvariable=self.preset_var, values=list(EFFECT_PRESETS), state="readonly", width=18,
+                          height=len(EFFECT_PRESETS))
         cb.pack(side="left", padx=6)
         cb.bind("<<ComboboxSelected>>", lambda e: (self.apply_preset(self.preset_var.get()), self.cv.focus_set()))
         ttk.Button(top, text="Clear effects", takefocus=0,
@@ -2644,12 +2711,14 @@ class ClipEditor:
         self.ev = {}
         left = [("Echo", "echo_on", [("Delay", "echo_delay", 50, 1000), ("Amount", "echo_amount", 0, 100)]),
                 ("Reverb", "reverb_on", [("Size", "reverb_size", 0, 100), ("Mix", "reverb_mix", 0, 100)]),
+                ("Stutter", "stutter_on", [("Repeats", "stutter_reps", 1, 6), ("Length", "stutter_ms", 60, 400)]),
                 ("Pitch", "pitch_on", [("", "pitch", -12, 12)]),
                 ("Speed", "speed_on", [("", "speed", 0.5, 2.0)])]
         right = [("Bass boost", "bass_on", [("", "bass", 0, 24)]),
                  ("Muffled", "muffle_on", [("", "muffle", 0, 100)]),
                  ("Phone / radio", "phone_on", [("Grit", "phone_grit", 0, 100)]),
-                 ("Reverse", "reverse", [])]
+                 ("Robot", "robot_on", [("Tone", "robot_tone", 20, 200)]),
+                 ("Reverse clip", "reverse", [("check", "reverse_end", "Reverse result", 0)])]
         cols = ttk.Frame(box)
         cols.grid(row=1, column=0, sticky="w")
         for c, (items, name_w) in enumerate(((left, 7), (right, 13))):
@@ -2662,6 +2731,11 @@ class ClipEditor:
                 ttk.Checkbutton(row, text=name, variable=v, width=name_w, takefocus=0,
                                 command=self.on_effects).pack(side="left")
                 for label, key, lo, hi in sliders:
+                    if label == "check":                    # a second tick box on the same row
+                        v2 = self.ev[key] = tk.BooleanVar(value=self.efx[key])
+                        ttk.Checkbutton(row, text=lo, variable=v2, takefocus=0,
+                                        command=self.on_effects).pack(side="left", padx=(8, 0))
+                        continue
                     ttk.Label(row, text=label, foreground=C["muted"], width=7, anchor="e").pack(side="left")
                     var = self.ev[key] = tk.DoubleVar(value=self.efx[key])
                     ttk.Scale(row, from_=lo, to=hi, variable=var, length=110,
@@ -2674,10 +2748,11 @@ class ClipEditor:
     @staticmethod
     def effect_text(key, v):
         return {"echo_delay": f"{v:.0f} ms", "pitch": f"{v:+.0f} st" if v else "0 st",
-                "speed": f"{v:.2f}x", "bass": f"+{v:.0f} dB"}.get(key, f"{v:.0f}%")
+                "speed": f"{v:.2f}x", "bass": f"+{v:.0f} dB", "robot_tone": f"{v:.0f} Hz",
+                "stutter_reps": f"{v:.0f}x", "stutter_ms": f"{v:.0f} ms"}.get(key, f"{v:.0f}%")
 
     def on_effects(self, turn_on=None):
-        if turn_on and turn_on != "reverse":
+        if turn_on and turn_on not in ("reverse", "reverse_end"):
             self.ev[turn_on].set(True)             # moving a slider switches its effect on
         for key, var in self.ev.items():
             if key.endswith("_lbl"):
@@ -2689,7 +2764,7 @@ class ClipEditor:
             v = float(v)
             if key == "speed":
                 v = round(v * 20) / 20
-            elif key == "echo_delay":
+            elif key in ("echo_delay", "stutter_ms"):
                 v = int(round(v / 10) * 10)
             else:
                 v = int(round(v))
@@ -2755,21 +2830,40 @@ class ClipEditor:
             self.fx_lbl.config(text=f"Effects on - result {fmt_time(len(out) / self.rate)}",
                                foreground=C["green"])
             if self.pending_play is not None:
-                off, self.pending_play = self.pending_play, None
-                self.player.play(min(off, len(out)), len(out), out)
+                frac, self.pending_play = self.pending_play, None
+                self.player.play(self.frac_to_result(frac, len(out)), len(out), out)
             return
         self.fx_lbl.config(text="Effects on - working...", foreground=C["muted"])
         if (self.job is None or self.job["key"] != key) and (now - self.key_time > 0.25 or self.pending_play is not None):
             self.start_render(key)
 
-    def play_fx(self, offset):
+    def frac_to_result(self, frac, out_len):
+        """Where (in frames of the effects result) a point of the trimmed clip ends up. 0 = start."""
+        if frac <= 0:
+            return 0
+        body = (self.end - self.start) / self.speed_factor
+        f = 1 - frac if self.efx["reverse"] else frac
+        pos = stutter_frames(self.efx, self.rate) + f * body
+        if self.efx["reverse_end"]:
+            pos = out_len - pos
+        return int(max(0, min(out_len, pos)))
+
+    def result_to_frac(self, pos, out_len):
+        """The other way round, for drawing the playhead on the waveform."""
+        if self.efx["reverse_end"]:
+            pos = out_len - pos
+        body = max(1.0, (self.end - self.start) / self.speed_factor)
+        f = min(1.0, max(0.0, (pos - stutter_frames(self.efx, self.rate)) / body))
+        return 1 - f if self.efx["reverse"] else f
+
+    def play_fx(self, frac):
         self.player.stop()
         key = self.fx_key()
         if self.preview and self.preview[0] == key:
             out = self.preview[1]
-            self.player.play(min(offset, len(out)), len(out), out)
+            self.player.play(self.frac_to_result(frac, len(out)), len(out), out)
         else:
-            self.pending_play = offset             # starts as soon as the render is ready
+            self.pending_play = frac               # starts as soon as the render is ready
             self.fx_tick()
 
     def final_render(self):
@@ -2849,9 +2943,7 @@ class ClipEditor:
         if effects_active(self.efx):
             body = self.end - self.start
             frac = (self.cursor - self.start) / body if self.start <= self.cursor < self.end and body else 0.0
-            if self.efx["reverse"]:
-                frac = 1 - frac if frac else 0.0
-            self.play_fx(int(frac * body / self.speed_factor))
+            self.play_fx(frac)
         else:
             self.player.play(self.cursor, self.end if self.cursor < self.end else self.n)
 
