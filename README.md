@@ -2,7 +2,7 @@
 
 # Soundpad Recorder
 
-**Instant replay for your soundboard.** Clip the last few seconds of whatever your PC is playing and it lands straight in [Soundpad](https://store.steampowered.com/app/629520/Soundpad/) with its own hotkey — ready to play through your mic in Discord or games.
+**Instant replay + soundboard in one.** Clip the last few seconds of whatever your PC is playing and it gets its own hotkey — ready to play through your mic in Discord or games. The app plays sounds itself through a virtual mic (SteelSeries Sonar or VB-Cable), so you don't need Soundpad; it can still use [Soundpad](https://store.steampowered.com/app/629520/Soundpad/) if you have no virtual mic.
 
 ## Download
 
@@ -10,7 +10,16 @@
 
 > ⚠️ **Don't use the green "Code → Download ZIP" button** — that's the source code, not the app, and it can't update itself. Use the **Releases** link above.
 
-No Python or anything else to install. You only need **Soundpad (Steam)** set up as your mic as usual, on Windows 10 or 11.
+No Python or anything else to install. Windows 10 or 11, plus **one** of:
+- **SteelSeries Sonar** (found automatically), or
+- **VB-Cable** (free — the app installs it for you: *More ▾ → Playback & virtual mic → Set up a virtual mic*), or
+- **Soundpad (Steam)**, the old way.
+
+### Playing sounds without Soundpad
+
+The app plays each clip into your headphones **and** into the virtual mic. The first time, it offers to make the virtual mic your **Windows mic**, so Discord, games and every app on *"Default"* hear your sounds with no setup. With VB-Cable it passes your real mic through too (and gives Windows your normal mic back when you close the app). Apps where you picked a mic by hand need it set to *Default* (or the virtual mic) once.
+
+*More ▾ → Playback & virtual mic* has volumes for what others hear / what you hear, **Test what others hear**, and the choice between this app and Soundpad. *More ▾ → Import my Soundpad sounds* copies your whole Soundpad list over, hotkeys included.
 
 > Windows may say *"Windows protected your PC"* because the app isn't code-signed. Click **More info → Run anyway**.
 
@@ -23,13 +32,12 @@ The app keeps listening to your PC audio in the background. Press a key and the 
 | **F9** | Save the **last 5 seconds** |
 | **F10** | Save the **last 10 seconds** |
 | **F6** / **F7** | Manual record **start** / **stop** (up to 5 min) |
-| **F8** | Stop whatever Soundpad is playing |
+| **F8** | Stop the sound that's playing |
 | **Ctrl+Alt+1, 2, 3 …** | Play your saved clips (each new clip gets the next free one) |
 
 Every saved clip is:
 1. saved as a `.wav` (default: `Documents\Soundpad Recordings`),
-2. added to your Soundpad list automatically,
-3. given its own play hotkey, which plays it through Soundpad (speakers + mic).
+2. given its own play hotkey, which plays it into your headphones + mic (through the virtual mic, or Soundpad).
 
 All keys can be rebound in **Settings** — click a key's button and press the combo you want. You can also set clip lengths, turn keys off, use one key to start *and* stop recording, and change the save folder.
 
