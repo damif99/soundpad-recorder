@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.15"        # bump this before running make_update.py
+VERSION = "1.16"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -77,6 +77,7 @@ DEFAULTS = {
     "vmic_prev_roles": {},           # {"0"/"1"/"2": device id} - each Windows mic role before the switch
     "real_mic": "",                  # your real mic, passed through into a virtual cable
     "vol_me": 100,                   # % - sounds in your headphones
+    "listen_device": "",             # where YOU hear sounds ("" = whatever Windows' speaker is)
     "vol_mic": 100,                  # % - sounds others hear
     "hotkey_pool": [f"ctrl+alt+{k}" for k in "1234567890qwertyuiopasdfghjklzxcvbnm"],
     "clips": [],                     # [{"path":..., "title":..., "hotkey":...}]
@@ -1482,19 +1483,28 @@ class App:
             self.root.after(0, lambda: on_done(None if combo == "esc" else combo))
         threading.Thread(target=work, daemon=True).start()
 
-    def change_keys(self):
+    def change_keys(self, tab="general"):
         win = tk.Toplevel(self.root)
         win.withdraw()                 # build hidden, then show with a dark title bar
         win.title("Settings")
         win.resizable(False, False)
         win.transient(self.root)
+        nb = ttk.Notebook(win)
+        nb.grid(row=0, column=0, padx=8, pady=(8, 0), sticky="nswe")
+        gen = ttk.Frame(nb)
+        pbk = ttk.Frame(nb)
+        nb.add(gen, text="  General  ")
+        nb.add(pbk, text="  Playback & virtual mic  ")
+        pb_save = self.build_playback_panel(pbk, win)
+        if tab == "playback":
+            nb.select(pbk)
         pending = {k: self.st.get(k) or "" for k, _ in self.BASE_KEYS}
         buttons = {}
         busy = {"key": None}
         toggle = tk.BooleanVar(value=bool(pending["rec_start_key"]) and
                                pending["rec_start_key"] == pending["rec_stop_key"])
 
-        keys_box = ttk.LabelFrame(win, text="Hotkeys  (click a button, then press the keys you want)",
+        keys_box = ttk.LabelFrame(gen, text="Hotkeys  (click a button, then press the keys you want)",
                                   padding=8)
         keys_box.grid(row=0, column=0, padx=10, pady=(10, 4), sticky="we")
 
@@ -1561,7 +1571,7 @@ class App:
                         variable=toggle, command=refresh_buttons).grid(
             row=len(self.BASE_KEYS), column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        len_box = ttk.LabelFrame(win, text="Clip lengths (seconds)", padding=8)
+        len_box = ttk.LabelFrame(gen, text="Clip lengths (seconds)", padding=8)
         len_box.grid(row=1, column=0, padx=10, pady=4, sticky="we")
         secs = {}
         for c, (k, label) in enumerate([("clip_a_seconds", "Clip A"), ("clip_b_seconds", "Clip B")]):
@@ -1570,7 +1580,7 @@ class App:
             ttk.Spinbox(len_box, from_=1, to=120, width=5, textvariable=v).grid(row=0, column=c * 2 + 1)
             secs[k] = v
 
-        src_box = ttk.LabelFrame(win, text="What to record", padding=8)
+        src_box = ttk.LabelFrame(gen, text="What to record", padding=8)
         src_box.grid(row=2, column=0, padx=10, pady=4, sticky="we")
         src = tk.StringVar(value=self.st.get("rec_source", "all"))
         app_var = tk.StringVar(value=self.st.get("rec_app", ""))
@@ -1600,7 +1610,7 @@ class App:
                   ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         folder = tk.StringVar(value=self.st["save_dir"])
-        fr = ttk.LabelFrame(win, text="Save folder", padding=8)
+        fr = ttk.LabelFrame(gen, text="Save folder", padding=8)
         fr.grid(row=3, column=0, padx=10, pady=4, sticky="we")
         ttk.Label(fr, textvariable=folder, width=48).pack(side="left")
 
@@ -1658,9 +1668,10 @@ class App:
                 self.buffer.keep = self.keep_seconds()
             self.update_keys_label()
             self.refresh_list()
+            pb_save()
             close()
 
-        opts = ttk.Frame(win)
+        opts = ttk.Frame(gen)
         opts.grid(row=4, column=0, padx=12, pady=(4, 0), sticky="w")
         auto_upd = tk.BooleanVar(value=self.st.get("auto_update_check", True))
         to_tray = tk.BooleanVar(value=self.st.get("close_to_tray", True))
@@ -1681,7 +1692,7 @@ class App:
             ttk.Checkbutton(opts, text=text, variable=var).pack(anchor="w", pady=1)
 
         bottom = ttk.Frame(win, padding=(10, 6, 10, 10))
-        bottom.grid(row=5, column=0, sticky="we")
+        bottom.grid(row=1, column=0, sticky="we")
         ttk.Button(bottom, text="Reset to defaults", command=reset).pack(side="left")
         ttk.Button(bottom, text="Cancel", command=close).pack(side="right")
         ttk.Button(bottom, text="Save", command=save).pack(side="right", padx=6)
@@ -1879,7 +1890,20 @@ class App:
         vm = self.vmic if self.player_mode() == "builtin" else None
         fwd = self.real_mic_name() if vm and not vm["has_mic"] else None
         self.player.configure(vm["play_name"] if vm else None, fwd,
-                              self.st.get("vol_me", 100) / 100, self.st.get("vol_mic", 100) / 100)
+                              self.st.get("vol_me", 100) / 100, self.st.get("vol_mic", 100) / 100,
+                              self.listen_device())
+
+    def listen_device(self):
+        """Chosen speakers if they still exist, else None (= follow Windows' speaker)."""
+        name = self.st.get("listen_device") or ""
+        if not name:
+            return None
+        try:
+            if name in {n for _, n in audio_endpoints(0)}:
+                return name
+        except Exception:
+            return None
+        return None
 
     def player_text(self):
         if self.player_mode() == "soundpad":
@@ -1992,14 +2016,13 @@ class App:
             "(If an app was open before, it may need a restart to notice.)"), parent=parent)
 
     def playback_dialog(self):
-        win = tk.Toplevel(self.root)
-        win.withdraw()
-        win.title("Playback & virtual mic")
-        win.resizable(False, False)
-        win.transient(self.root)
+        self.change_keys(tab="playback")
+
+    def build_playback_panel(self, panel, win):
+        """The Playback & virtual mic tab of Settings. Returns its save function."""
         pad = dict(padx=10, pady=4, sticky="we")
 
-        box = ttk.LabelFrame(win, text="Who plays your sounds", padding=8)
+        box = ttk.LabelFrame(panel, text="Who plays your sounds", padding=8)
         box.grid(row=0, column=0, **pad)
         mode = tk.StringVar(value=self.st.get("player", "auto"))
         for r, (val, text) in enumerate([
@@ -2008,7 +2031,7 @@ class App:
                 ("soundpad", "Always Soundpad (the old way)")]):
             ttk.Radiobutton(box, text=text, value=val, variable=mode).grid(row=r, column=0, sticky="w")
 
-        vbox = ttk.LabelFrame(win, text="Virtual mic (how Discord and games hear your sounds)", padding=8)
+        vbox = ttk.LabelFrame(panel, text="Virtual mic (how Discord and games hear your sounds)", padding=8)
         vbox.grid(row=1, column=0, **pad)
         info = ttk.Label(vbox, justify="left")
         info.grid(row=0, column=0, columnspan=3, sticky="w")
@@ -2048,8 +2071,27 @@ class App:
             "set to \"Default\" or to the virtual mic once.")).grid(row=4, column=0, columnspan=3, sticky="w",
                                                                     pady=(8, 0))
 
-        obox = ttk.LabelFrame(win, text="Sound volume", padding=8)
-        obox.grid(row=2, column=0, **pad)
+        lbox = ttk.LabelFrame(panel, text="Where you hear sounds", padding=8)
+        lbox.grid(row=2, column=0, **pad)
+        DEFAULT_OUT = "Windows default speaker"
+        try:
+            outs = [n for _, n in audio_endpoints(0) if not self.vmic or n != self.vmic["play_name"]]
+        except Exception:
+            outs = []
+        try:
+            cur_out = default_endpoint(0)[1]
+        except Exception:
+            cur_out = ""
+        listen = tk.StringVar(value=self.st.get("listen_device") or DEFAULT_OUT)
+        ttk.Label(lbox, text="Listen on:").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(lbox, textvariable=listen, values=[DEFAULT_OUT] + outs, state="readonly",
+                     width=48).grid(row=0, column=1, padx=6, sticky="w")
+        ttk.Label(lbox, foreground=C["muted"], text=(
+            f"Windows default follows your speaker setting (now: {cur_out or 'unknown'})")
+                  ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        obox = ttk.LabelFrame(panel, text="Sound volume", padding=8)
+        obox.grid(row=3, column=0, **pad)
         vols = {}
         for r, (k, text) in enumerate([("vol_mic", "Others hear"), ("vol_me", "You hear")]):
             ttk.Label(obox, text=text, width=12).grid(row=r, column=0, sticky="w")
@@ -2074,6 +2116,7 @@ class App:
             self.st["play_on_mic"], self.st["play_on_speakers"] = on_mic.get(), on_me.get()
             if real.get():
                 self.st["real_mic"] = real.get()
+            self.st["listen_device"] = "" if listen.get() == DEFAULT_OUT else listen.get()
             save_state(self.st)
             if bool(every.get()) != bool(self.st.get("vmic_everywhere")):
                 self.set_everywhere(every.get())
@@ -2081,13 +2124,7 @@ class App:
             self.sp_status.set(self.player_text())
             if self.player_mode() == "soundpad":
                 threading.Thread(target=self.ensure_soundpad, daemon=True).start()
-            win.destroy()
-        btns = ttk.Frame(win)
-        btns.grid(row=3, column=0, padx=10, pady=(4, 10), sticky="e")
-        ttk.Button(btns, text="Save", command=save).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="left")
-        dark_titlebar(win)
-        win.deiconify()
+        return save
         self.playback_win = win
 
     def mic_test(self, parent):
@@ -2475,6 +2512,10 @@ CHANGELOG = {
             "• 10 new presets: Auto-tune (one note), Auto-tune robot, Auto-tune singer,\n"
             "   Auto-tune chipmunk, Crowd, Small group, Stadium crowd, Angry mob, Choir,\n"
             "   Chipmunk army",
+    "1.16": "• Settings now has two tabs: General, and Playback & virtual mic\n"
+            "• New \"Listen on\" choice: hear sounds on Windows' default speaker (follows it\n"
+            "   when you switch) or pick a specific speaker / headset\n"
+            "• Clicking the status at the top right opens the Playback tab",
     "1.15": "• Built-in player now uses VB-Cable only (the Sonar route didn't carry your voice)\n"
             "• If the app had switched your Windows mic to Sonar, it switches it back\n"
             "• Each Windows mic role (normal + calls) is saved and put back separately\n"
@@ -2548,6 +2589,12 @@ def apply_dark_theme(root):
     s.configure("Treeview.Heading", background=C["panel_hi"], foreground=C["muted"], relief="flat",
                 font=("Segoe UI", 9, "bold"))
     s.map("Treeview.Heading", background=[("active", C["border"])])
+    s.configure("TNotebook", background=C["bg"], bordercolor=C["border"], tabmargins=(0, 0, 0, 0))
+    s.configure("TNotebook.Tab", background=C["panel"], foreground=C["muted"], padding=(12, 5),
+                bordercolor=C["border"], lightcolor=C["panel"])
+    s.map("TNotebook.Tab", background=[("selected", C["accent"]), ("active", C["panel_hi"])],
+          foreground=[("selected", "#ffffff"), ("active", C["fg"])],
+          lightcolor=[("selected", C["accent"])])
     s.configure("TLabelframe", background=C["bg"], bordercolor=C["border"])
     s.configure("TLabelframe.Label", background=C["bg"], foreground=C["muted"])
     s.configure("TCheckbutton", background=C["bg"], indicatorbackground=C["panel"],
@@ -4213,6 +4260,7 @@ class Player:
         self.voices = {"me": [], "mic": []}
         self.mic_name = None             # virtual mic playback device (None = nobody else hears)
         self.forward = None              # real mic to pass through into the virtual mic (cables only)
+        self.listen = None               # speakers/headphones for "me" (None = Windows' default)
         self.vol = {"me": 1.0, "mic": 1.0}
         self.alive = True
         self.cache = {}
@@ -4224,9 +4272,9 @@ class Player:
             threading.Thread(target=self._run, args=(k,), daemon=True).start()
 
     # -------------------------------------------------- control (any thread)
-    def configure(self, mic_name, forward=None, vol_me=1.0, vol_mic=1.0):
+    def configure(self, mic_name, forward=None, vol_me=1.0, vol_mic=1.0, listen=None):
         with self.lock:
-            self.mic_name, self.forward = mic_name, forward
+            self.mic_name, self.forward, self.listen = mic_name, forward, listen or None
             self.vol = {"me": vol_me, "mic": vol_mic}
         for e in self.wake.values():
             e.set()
@@ -4276,6 +4324,8 @@ class Player:
     def _device_name(self, kind):
         if kind == "mic":
             return self.mic_name
+        if self.listen:
+            return self.listen
         now = time.monotonic()                          # follows Windows' current speakers / headphones
         if now - getattr(self, "_out_checked", 0) > 2:
             self._out_checked = now

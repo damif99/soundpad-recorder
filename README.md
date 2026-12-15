@@ -18,7 +18,7 @@ No Python or anything else to install. Windows 10 or 11, plus **one** of:
 
 The app plays each clip into your headphones **and** into the virtual mic. The first time, it offers to make the virtual mic your **Windows mic**, so every app on *"Default"* hears your sounds. It passes your real mic through too, and gives Windows your normal mic back when you close the app. Apps where you picked a mic by hand (Discord usually does: *Settings → Voice & Video → Input Device*) need it set to *Default* once; **Which apps miss my sounds?** lists any app still reading your real mic directly.
 
-*More ▾ → Playback & virtual mic* has volumes for what others hear / what you hear, **Test what others hear**, and the choice between this app and Soundpad. *More ▾ → Import my Soundpad sounds* copies your whole Soundpad list over, hotkeys included.
+*Settings → Playback & virtual mic* (or click the status at the top right) has **Listen on** (Windows' default speaker, or pick one), volumes for what others hear / what you hear, **Test what others hear**, and the choice between this app and Soundpad. *More ▾ → Import my Soundpad sounds* copies your whole Soundpad list over, hotkeys included.
 
 > Windows may say *"Windows protected your PC"* because the app isn't code-signed. Click **More info → Run anyway**.
 
