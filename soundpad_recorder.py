@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.12.1"        # bump this before running make_update.py
+VERSION = "1.13"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -1980,6 +1980,13 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.13": "• New effect: Auto-tune - pick a note (C to B) and the voice is held on it,\n"
+            "   or tick Key's scale to snap to that key's notes like a singer\n"
+            "• New effect: Crowd - sounds like lots of people saying it. People = how many,\n"
+            "   Spread = how out of sync they are\n"
+            "• 10 new presets: Auto-tune (one note), Auto-tune robot, Auto-tune singer,\n"
+            "   Auto-tune chipmunk, Crowd, Small group, Stadium crowd, Angry mob, Choir,\n"
+            "   Chipmunk army",
 }
 
 
@@ -2344,7 +2351,12 @@ EFFECT_DEFAULTS = {
     "robot_on": False, "robot_tone": 50,      # Hz ring modulator (30 = Dalek)
     "stutter_on": False, "stutter_reps": 3, "stutter_ms": 150,   # "w-w-w-what"
     "reverse_end": False,                     # reverse the finished result (with "reverse": ghost swell)
+    "tune_on": False, "tune_note": 0,         # auto-tune: hold every sung/said bit on this note (0 = C .. 11 = B)
+    "tune_scale": False,                      #   ...or snap to the nearest note of that key's major scale
+    "crowd_on": False, "crowd_size": 10, "crowd_spread": 40,   # people, % (how out of sync they are)
 }
+
+NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 EFFECT_PRESETS = {
     # rooms & places
@@ -2388,6 +2400,23 @@ EFFECT_PRESETS = {
     # loud (still volume-limited)
     "Bass boosted": {"bass_on": True, "bass": 18},
     "Deep fried": {"bass_on": True, "bass": 24, "phone_on": True, "phone_grit": 100},
+    # auto-tune (pick the note with the Note slider)
+    "Auto-tune (one note)": {"tune_on": True, "tune_note": 9},
+    "Auto-tune robot": {"tune_on": True, "tune_note": 2, "robot_on": True, "robot_tone": 110,
+                        "reverb_on": True, "reverb_size": 25, "reverb_mix": 20},
+    "Auto-tune singer (C major)": {"tune_on": True, "tune_note": 0, "tune_scale": True,
+                                   "reverb_on": True, "reverb_size": 45, "reverb_mix": 25},
+    "Auto-tune chipmunk": {"tune_on": True, "tune_note": 4, "pitch_on": True, "pitch": 7},
+    # crowds
+    "Crowd": {"crowd_on": True, "crowd_size": 12, "crowd_spread": 45},
+    "Small group": {"crowd_on": True, "crowd_size": 4, "crowd_spread": 25},
+    "Stadium crowd": {"crowd_on": True, "crowd_size": 30, "crowd_spread": 70, "reverb_on": True,
+                      "reverb_size": 85, "reverb_mix": 40},
+    "Angry mob": {"crowd_on": True, "crowd_size": 20, "crowd_spread": 60, "pitch_on": True, "pitch": -2,
+                  "bass_on": True, "bass": 6},
+    "Choir": {"crowd_on": True, "crowd_size": 16, "crowd_spread": 8, "tune_on": True, "tune_note": 0,
+              "tune_scale": True, "reverb_on": True, "reverb_size": 90, "reverb_mix": 45},
+    "Chipmunk army": {"crowd_on": True, "crowd_size": 15, "crowd_spread": 35, "pitch_on": True, "pitch": 9},
     # fun
     "Reversed": {"reverse": True},
     "Stutter": {"stutter_on": True, "stutter_reps": 3, "stutter_ms": 150},
@@ -2398,7 +2427,8 @@ def effects_active(e):
     return bool(e["reverse"] or (e["speed_on"] and e["speed"] != 1.0) or (e["pitch_on"] and e["pitch"] != 0)
                 or e["echo_on"] or e["reverb_on"] or (e["bass_on"] and e["bass"] > 0)
                 or (e["muffle_on"] and e["muffle"] > 0) or e["phone_on"] or e["robot_on"]
-                or (e["stutter_on"] and e["stutter_reps"] > 0) or e["reverse_end"])
+                or (e["stutter_on"] and e["stutter_reps"] > 0) or e["reverse_end"]
+                or e.get("tune_on") or e.get("crowd_on"))
 
 
 def _fft_convolve(x, h, abort, block=1 << 16):
@@ -2566,6 +2596,161 @@ def fx_stutter(x, rate, reps, ms):
     return np.concatenate([chunk] * int(reps) + [x])
 
 
+def _pitch_track(mono, rate, abort, hop):
+    """Pitch of every `hop` frames (YIN). Returns (f0 Hz, voiced bool) per frame; frame i is
+    centred on sample i*hop + W/2."""
+    fmin, fmax = 70.0, 1000.0
+    W = int(rate / fmin) + 1                     # analysis window = longest period
+    maxlag, minlag = W, max(2, int(rate / fmax))
+    n = len(mono)
+    starts = np.arange(0, max(1, n - 2 * W), hop)
+    f0 = np.zeros(len(starts), np.float32)
+    voiced = np.zeros(len(starts), bool)
+    if n < 2 * W:
+        return f0, voiced
+    size = 1 << int(np.ceil(np.log2(2 * W + maxlag)))
+    loud_floor = max(150.0, 0.04 * float(np.sqrt(np.mean(mono ** 2)) if n else 0) * 3)
+    lags = np.arange(maxlag + 1)
+    for b in range(0, len(starts), 400):
+        if abort():
+            raise EffectsCancelled
+        st = starts[b:b + 400]
+        fr = mono[st[:, None] + np.arange(2 * W)[None, :]].astype(np.float64)
+        a = fr[:, :W]
+        r = np.fft.irfft(np.conj(np.fft.rfft(a, size, axis=1)) * np.fft.rfft(fr, size, axis=1), size, axis=1)[:, :maxlag + 1]
+        cs = np.concatenate([np.zeros((len(fr), 1)), np.cumsum(fr ** 2, axis=1)], axis=1)
+        e0 = cs[:, W:W + 1]
+        et = cs[:, lags + W] - cs[:, lags]
+        d = np.maximum(e0 + et - 2 * r, 0)
+        d[:, 0] = 0
+        cm = np.cumsum(d[:, 1:], axis=1)
+        cmnd = np.ones_like(d)
+        cmnd[:, 1:] = d[:, 1:] * np.arange(1, maxlag + 1) / np.maximum(cm, 1e-9)
+        cmnd[:, :minlag] = 2.0
+        below = cmnd < 0.2
+        has = below.any(axis=1)
+        tau = np.where(has, below.argmax(axis=1), np.argmin(cmnd, axis=1))
+        rows = np.arange(len(fr))
+        for _ in range(60):                      # walk down to the bottom of that dip
+            nxt = np.minimum(tau + 1, maxlag)
+            step = cmnd[rows, nxt] < cmnd[rows, tau]
+            if not step.any():
+                break
+            tau = np.where(step, nxt, tau)
+        t0 = np.clip(tau, 1, maxlag - 1)
+        y0, y1, y2 = cmnd[rows, t0 - 1], cmnd[rows, t0], cmnd[rows, t0 + 1]
+        den = y0 - 2 * y1 + y2
+        frac = np.where(np.abs(den) > 1e-12, 0.5 * (y0 - y2) / np.where(den == 0, 1, den), 0)
+        period = t0 + np.clip(frac, -1, 1)
+        rms = np.sqrt(np.mean(a ** 2, axis=1))
+        v = has & (cmnd[rows, t0] < 0.25) & (rms > loud_floor)
+        f0[b:b + 400] = rate / period
+        voiced[b:b + 400] = v
+    # clean up: drop 1-2 frame blips and smooth octave jumps with a 5-frame median
+    if len(f0) >= 5:
+        pad = np.pad(f0, 2, mode="edge")
+        med = np.median(np.stack([pad[k:k + len(f0)] for k in range(5)]), axis=0)
+        jump = np.abs(np.log2(np.maximum(f0, 1) / np.maximum(med, 1))) > 0.4
+        f0 = np.where(jump, med, f0).astype(np.float32)
+        vp = np.pad(voiced, 1)
+        voiced = voiced & (vp[:-2] | vp[2:])
+    return f0, voiced
+
+
+def fx_autotune(x, rate, note, scale, abort):
+    """Hard auto-tune. Every voiced moment is moved to the nearest `note` (any octave), or with
+    scale=True to the nearest note of that key's major scale. Pitch-synchronous overlap-add, so the
+    voice keeps its own sound (no chipmunk) and the length stays the same."""
+    n, ch = x.shape
+    hop = max(1, int(rate * 0.005))
+    mono = x.mean(axis=1)
+    f0, voiced = _pitch_track(mono, rate, abort, hop)
+    if not voiced.any():
+        return x
+    W = int(rate / 70.0) + 1
+    midi = 69 + 12 * np.log2(np.maximum(f0, 1) / 440.0)
+    if scale:
+        allowed = np.array([(note + k) % 12 for k in (0, 2, 4, 5, 7, 9, 11)])
+        cand = np.round(midi)[:, None] + np.arange(-2, 3)[None, :]
+        ok = np.isin(np.mod(cand, 12), allowed)
+        dist = np.where(ok, np.abs(cand - midi[:, None]), 99)
+        target = cand[np.arange(len(cand)), dist.argmin(axis=1)]
+    else:
+        dlt = np.mod(note - midi, 12)
+        target = midi + np.where(dlt > 6, dlt - 12, dlt)
+    ratio = np.where(voiced, 2 ** ((target - midi) / 12), 1.0)
+    ratio = np.convolve(np.pad(ratio, 1, mode="edge"), np.ones(3) / 3, mode="valid")   # no clicks at note changes
+    period = np.where(voiced, rate / np.maximum(f0, 1), rate * 0.01)   # unvoiced: plain 10 ms grains
+
+    def frame_at(p):
+        return int(min(len(f0) - 1, max(0, (p - W // 2) // hop)))
+
+    marks, lens = [], []                       # analysis marks: one per period of the input
+    p = 0.0
+    while p < n:
+        i = frame_at(p)
+        T = float(period[i])
+        marks.append(p)
+        lens.append(T)
+        p += T
+    marks = np.asarray(marks)
+    out = np.zeros((n, ch), np.float32)
+    wsum = np.zeros(n, np.float32)
+    s, count = 0.0, 0
+    while s < n:
+        count += 1
+        if count % 1000 == 0 and abort():
+            raise EffectsCancelled
+        i = frame_at(s)
+        k = int(np.clip(np.searchsorted(marks, s), 1, len(marks) - 1))
+        k = k if abs(marks[k] - s) < abs(marks[k - 1] - s) else k - 1
+        L = max(2, int(lens[k]))
+        a, c = int(marks[k]), int(s)
+        lo = max(-L, -a, -c)
+        hi = min(L, n - 1 - a, n - 1 - c)
+        if hi > lo:
+            w = (0.5 + 0.5 * np.cos(np.pi * np.arange(lo, hi + 1) / L)).astype(np.float32)
+            out[c + lo:c + hi + 1] += x[a + lo:a + hi + 1] * w[:, None]
+            wsum[c + lo:c + hi + 1] += w
+        s += float(period[i]) / float(ratio[i]) if voiced[i] else float(period[i])
+    return out / np.maximum(wsum, 1.0)[:, None]
+
+
+def fx_crowd(x, rate, size, spread, abort):
+    """Lots of people saying it: copies that are each a bit higher / lower, a bit late,
+    slightly wobbly, louder or quieter and placed left or right."""
+    rng = np.random.default_rng(4242)
+    n, ch = x.shape
+    mono = x.mean(axis=1).astype(np.float32)
+    max_delay = rate * (0.012 + 0.30 * spread / 100.0)
+    voices = []
+    for v in range(int(size) - 1):
+        r = 2 ** (rng.uniform(-1.3, 1.3) / 12)          # different voice heights
+        d = rng.uniform(0.004 * rate, max_delay)
+        depth, wob, ph = rng.uniform(0.0008, 0.003) * rate, rng.uniform(0.15, 0.9), rng.uniform(0, 6.3)
+        gain = rng.uniform(0.45, 1.0)
+        pan = rng.uniform(-0.85, 0.85) if ch == 2 else 0.0
+        voices.append((r, d, depth, wob, ph, gain, pan))
+    total = max([n] + [int(n / v[0] + v[1] + v[2]) + 2 for v in voices])
+    out = np.zeros((total, ch), np.float32)
+    out[:n] += x * 0.7                                    # the original, a bit in front
+    t = np.arange(total, dtype=np.float64)
+    for r, d, depth, wob, ph, gain, pan in voices:
+        if abort():
+            raise EffectsCancelled
+        pos = (t - d) * r + depth * np.sin(2 * np.pi * wob * t / rate + ph)
+        ok = (pos >= 0) & (pos <= n - 1)
+        y = np.zeros(total, np.float32)
+        y[ok] = np.interp(pos[ok], np.arange(n), mono)
+        if ch == 2:
+            ang = (pan + 1) * np.pi / 4
+            out[:, 0] += y * gain * np.cos(ang) * 1.41
+            out[:, 1] += y * gain * np.sin(ang) * 1.41
+        else:
+            out[:, 0] += y * gain
+    return out * (1.6 / np.sqrt(size))
+
+
 def stutter_frames(e, rate):
     """How many frames the stutter adds in front (for the playhead)."""
     if not (e["stutter_on"] and e["stutter_reps"] > 0):
@@ -2581,6 +2766,8 @@ def apply_effects(audio, rate, e, abort=lambda: False):
     x = audio.astype(np.float32)
     if e["reverse"]:
         x = x[::-1].copy()
+    if e.get("tune_on"):
+        x = fx_autotune(x, rate, int(e["tune_note"]) % 12, bool(e["tune_scale"]), abort)
     if e["phone_on"]:
         x = fx_phone(x, rate, e["phone_grit"], abort)
     if e["muffle_on"] and e["muffle"] > 0:
@@ -2595,6 +2782,8 @@ def apply_effects(audio, rate, e, abort=lambda: False):
         x = fx_robot(x, rate, e["robot_tone"])
     if e["stutter_on"] and e["stutter_reps"] > 0:
         x = fx_stutter(x, rate, e["stutter_reps"], e["stutter_ms"])
+    if e.get("crowd_on"):
+        x = fx_crowd(x, rate, max(2, int(e["crowd_size"])), e["crowd_spread"], abort)
     if e["echo_on"]:
         x = fx_echo(x, rate, e["echo_delay"], e["echo_amount"])
     if e["reverb_on"]:
@@ -2936,8 +3125,8 @@ class ClipEditor:
         box.columnconfigure(0, weight=1)
         ttk.Label(top, text="Preset").pack(side="left")
         self.preset_var = tk.StringVar()
-        cb = ttk.Combobox(top, textvariable=self.preset_var, values=list(EFFECT_PRESETS), state="readonly", width=18,
-                          height=len(EFFECT_PRESETS))
+        cb = ttk.Combobox(top, textvariable=self.preset_var, values=list(EFFECT_PRESETS), state="readonly", width=25,
+                          height=min(25, len(EFFECT_PRESETS)))
         cb.pack(side="left", padx=6)
         cb.bind("<<ComboboxSelected>>", lambda e: (self.apply_preset(self.preset_var.get()), self.cv.focus_set()))
         ttk.Button(top, text="Clear effects", takefocus=0,
@@ -2949,12 +3138,15 @@ class ClipEditor:
         left = [("Echo", "echo_on", [("Delay", "echo_delay", 50, 1000), ("Amount", "echo_amount", 0, 100)]),
                 ("Reverb", "reverb_on", [("Size", "reverb_size", 0, 100), ("Mix", "reverb_mix", 0, 100)]),
                 ("Stutter", "stutter_on", [("Repeats", "stutter_reps", 1, 6), ("Length", "stutter_ms", 60, 400)]),
+                ("Crowd", "crowd_on", [("People", "crowd_size", 2, 30), ("Spread", "crowd_spread", 0, 100)]),
                 ("Pitch", "pitch_on", [("", "pitch", -12, 12)]),
                 ("Speed", "speed_on", [("", "speed", 0.5, 2.0)])]
         right = [("Bass boost", "bass_on", [("", "bass", 0, 24)]),
                  ("Muffled", "muffle_on", [("", "muffle", 0, 100)]),
                  ("Phone / radio", "phone_on", [("Grit", "phone_grit", 0, 100)]),
                  ("Robot", "robot_on", [("Tone", "robot_tone", 20, 200)]),
+                 ("Auto-tune", "tune_on", [("Note", "tune_note", 0, 11),
+                                           ("check", "tune_scale", "Key's scale", 0)]),
                  ("Reverse clip", "reverse", [("check", "reverse_end", "Reverse result", 0)])]
         cols = ttk.Frame(box)
         cols.grid(row=1, column=0, sticky="w")
@@ -2971,7 +3163,8 @@ class ClipEditor:
                     if label == "check":                    # a second tick box on the same row
                         v2 = self.ev[key] = tk.BooleanVar(value=self.efx[key])
                         ttk.Checkbutton(row, text=lo, variable=v2, takefocus=0,
-                                        command=self.on_effects).pack(side="left", padx=(8, 0))
+                                        command=lambda k=on_key: self.on_effects(
+                                            turn_on=None if k == "reverse" else k)).pack(side="left", padx=(8, 0))
                         continue
                     ttk.Label(row, text=label, foreground=C["muted"], width=7, anchor="e").pack(side="left")
                     var = self.ev[key] = tk.DoubleVar(value=self.efx[key])
@@ -2986,7 +3179,8 @@ class ClipEditor:
     def effect_text(key, v):
         return {"echo_delay": f"{v:.0f} ms", "pitch": f"{v:+.0f} st" if v else "0 st",
                 "speed": f"{v:.2f}x", "bass": f"+{v:.0f} dB", "robot_tone": f"{v:.0f} Hz",
-                "stutter_reps": f"{v:.0f}x", "stutter_ms": f"{v:.0f} ms"}.get(key, f"{v:.0f}%")
+                "stutter_reps": f"{v:.0f}x", "stutter_ms": f"{v:.0f} ms",
+                "tune_note": NOTE_NAMES[int(v) % 12], "crowd_size": f"{v:.0f}"}.get(key, f"{v:.0f}%")
 
     def on_effects(self, turn_on=None):
         if turn_on and turn_on not in ("reverse", "reverse_end"):
