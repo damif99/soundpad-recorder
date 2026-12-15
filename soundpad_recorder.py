@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.14"        # bump this before running make_update.py
+VERSION = "1.15"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -74,6 +74,7 @@ DEFAULTS = {
     "vmic_everywhere": False,        # the virtual mic is Windows' default mic (every app hears sounds)
     "vmic_asked": False,             # asked once whether to do that
     "vmic_prev_default": "",         # the default mic before that (put back when switched off)
+    "vmic_prev_roles": {},           # {"0"/"1"/"2": device id} - each Windows mic role before the switch
     "real_mic": "",                  # your real mic, passed through into a virtual cable
     "vol_me": 100,                   # % - sounds in your headphones
     "vol_mic": 100,                  # % - sounds others hear
@@ -388,6 +389,7 @@ class App:
         except Exception as e:
             print("virtual mic check:", e)
         self.player = Player(on_error=lambda m: self.set_status(m, "orange"))
+        self.undo_sonar_route()
         self.apply_player()
 
         try:  # own taskbar identity, so Windows shows our icon rather than Python's
@@ -729,7 +731,7 @@ class App:
             "Want a desktop shortcut? More ▾ → Create desktop shortcut.\n\n"
             "Each saved clip gets its own hotkey (Ctrl+Alt+1, Ctrl+Alt+2, ...). Press it to play "
             "the clip through your mic in Discord / games.\n\n"
-            "The app plays sounds itself through a virtual mic (SteelSeries Sonar or VB-Cable) - "
+            "The app plays sounds itself through a virtual mic (VB-Cable) - "
             "see More ▾ → Playback & virtual mic. No virtual mic? It uses Soundpad instead.\n"
             "Tip: if hotkeys don't work while a game is focused, right-click the app "
             "and 'Run as administrator'.\n\n"
@@ -1841,6 +1843,26 @@ class App:
             return "builtin" if self.vmic else "soundpad"
         return p
 
+    def undo_sonar_route(self):
+        """v1.14 could make SteelSeries Sonar's virtual mic the Windows mic. That route is gone
+        (Sonar doesn't always carry your voice) - put the Windows mic back once."""
+        if not self.st.get("vmic_everywhere"):
+            return
+        try:
+            cur = default_endpoint(1)[1]
+            if "sonar - microphone" in cur.lower():
+                prev = self.st.get("vmic_prev_default")
+                if prev and prev in {i for i, _ in audio_endpoints(1)}:
+                    set_default_mic(prev, roles=(0, 1))
+                self.st["vmic_everywhere"] = False
+                self.st["vmic_asked"] = False
+                save_state(self.st)
+            elif not self.vmic:
+                self.st["vmic_everywhere"] = False
+                save_state(self.st)
+        except Exception as e:
+            print("undo sonar:", e)
+
     def real_mic_name(self):
         vm = self.vmic
         name = self.st.get("real_mic") or ""
@@ -1899,23 +1921,75 @@ class App:
             if on:
                 if not vm:
                     raise RuntimeError("no virtual mic found")
-                cur_id, cur_name = default_endpoint(1)
-                if cur_id and cur_id != vm["rec_id"]:
-                    self.st["vmic_prev_default"] = cur_id
-                    self.st["real_mic"] = cur_name
+                roles = dict(self.st.get("vmic_prev_roles") or {})
+                for role in (0, 1, 2):
+                    rid, rname = default_endpoint(1, role)
+                    if rid and rid != vm["rec_id"]:
+                        roles[str(role)] = rid
+                        if role == 0:
+                            self.st["vmic_prev_default"] = rid
+                            self.st["real_mic"] = rname
+                self.st["vmic_prev_roles"] = roles
                 set_default_mic(vm["rec_id"])
             else:
-                prev = self.st.get("vmic_prev_default")
-                if prev and prev in {i for i, _ in audio_endpoints(1)}:
-                    set_default_mic(prev)
+                self.restore_windows_mic()
             self.st["vmic_everywhere"] = bool(on)
             save_state(self.st)
             self.apply_player()
             if not quiet:
                 self.set_status(("Every app now hears your sounds ✓" if on else
                                  "Windows mic set back to your normal one"), "green")
+                if on:
+                    self.root.after(1500, self.warn_direct_mic_users)
         except Exception as e:
             self.set_status(f"Couldn't change the Windows mic: {e}", "orange")
+
+    def restore_windows_mic(self):
+        """Give Windows back the mic(s) it had before the virtual mic took over (each role)."""
+        have = {i for i, _ in audio_endpoints(1)}
+        roles = self.st.get("vmic_prev_roles") or {}
+        if not roles and self.st.get("vmic_prev_default"):
+            roles = {"0": self.st["vmic_prev_default"], "1": self.st["vmic_prev_default"],
+                     "2": self.st["vmic_prev_default"]}
+        for role, rid in roles.items():
+            if rid in have:
+                set_default_mic(rid, roles=(int(role),))
+
+    def direct_mic_users(self):
+        """[(app, mic)] - apps that read a real mic directly, so they'd miss the sounds."""
+        vm = self.vmic
+        if not vm:
+            return []
+        me = os.getpid()
+        out = []
+        for dev, pid, exe, state in mic_sessions():
+            if pid in (0, me) or dev == vm["rec_name"] or not exe:
+                continue
+            if exe.lower() in ("audiodg.exe", "svchost.exe", "soundpad recorder.exe", "soundpad.exe", "python.exe", "pythonw.exe"):
+                continue
+            if (exe, dev) not in out:
+                out.append((exe, dev))
+        return out
+
+    def warn_direct_mic_users(self, parent=None, quiet_if_none=True):
+        try:
+            users = self.direct_mic_users()
+        except Exception as e:
+            print("mic users:", e)
+            return
+        if not users:
+            if not quiet_if_none:
+                messagebox.showinfo(APP_NAME, "No app is reading a mic directly - everything on \"Default\" "
+                                    "gets your voice + sounds ✓", parent=parent)
+            return
+        lines = "\n".join(f"  • {exe.replace('.exe', '')}  →  {dev}" for exe, dev in users[:8])
+        messagebox.showwarning(APP_NAME, (
+            "These apps read your mic directly, so they hear your voice but NOT your sounds:\n\n"
+            f"{lines}\n\n"
+            "Fix it once in each app: set its microphone / input device to \"Default\" "
+            f"(or to \"{self.vmic['rec_name']}\").\n\n"
+            "Discord: Settings → Voice & Video → Input Device → Default.\n"
+            "(If an app was open before, it may need a restart to notice.)"), parent=parent)
 
     def playback_dialog(self):
         win = tk.Toplevel(self.root)
@@ -1956,11 +2030,14 @@ class App:
         vm = self.vmic
         if vm:
             info.config(text=f"Found: {vm['rec_name']}  ✓\n"
-                             + ("Your voice already goes through it (Sonar), sounds are mixed in." if vm["has_mic"]
-                                else "This app passes your real mic into it, so people hear you and your sounds."))
-            if not vm["has_mic"]:
-                fwd_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
-            test_btn.grid(row=3, column=0, sticky="w", pady=(8, 0))
+                             "This app passes your real mic into it, so people hear you and your sounds.")
+            fwd_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+            brow = ttk.Frame(vbox)
+            brow.grid(row=3, column=0, sticky="w", pady=(8, 0))
+            test_btn = ttk.Button(brow, text="▶ Test what others hear", command=lambda: self.mic_test(win))
+            test_btn.pack(side="left")
+            ttk.Button(brow, text="Which apps miss my sounds?",
+                       command=lambda: self.warn_direct_mic_users(win, quiet_if_none=False)).pack(side="left", padx=6)
         else:
             info.config(text="No virtual mic found on this PC.\n"
                              "Without one only you hear the sounds (or use Soundpad). One click sets one up:")
@@ -2034,7 +2111,8 @@ class App:
                 self.player.stop()
                 lvl = float(np.sqrt(np.mean(audio.astype(np.float32) ** 2))) if audio.size else 0.0
                 self.set_status("Playing back what others heard..." if lvl > 30 else
-                                "Others heard silence - check the mic / Sonar settings", "green" if lvl > 30 else "orange")
+                                "Others heard silence - check \"Your real mic\" in Playback & virtual mic",
+                                "green" if lvl > 30 else "orange")
                 self.player.play_audio(audio, rate, to_me=True, to_mic=False)
             except Exception as e:
                 self.set_status(f"Test failed: {e}", "orange")
@@ -2105,6 +2183,10 @@ class App:
 
     def _vbcable_found(self, vm):
         self.vmic = vm
+        if self.st.get("player") == "soundpad":
+            self.st["player"] = "auto"
+        self.st["vmic_asked"] = False
+        save_state(self.st)
         if messagebox.askyesno(APP_NAME, f"{vm['rec_name']} is ready ✓\n\n"
                                "Restart Soundpad Recorder now to start using it?"):
             self.self_restart()
@@ -2172,9 +2254,9 @@ class App:
         try:
             self.player.close()
             vm = self.vmic
-            if self.st.get("vmic_everywhere") and vm and not vm["has_mic"] and self.st.get("vmic_prev_default"):
-                # a plain cable only carries your voice while this app runs: give Windows your mic back
-                set_default_mic(self.st["vmic_prev_default"])
+            if self.st.get("vmic_everywhere") and vm and not vm["has_mic"]:
+                # the cable only carries your voice while this app runs: give Windows your mic back
+                self.restore_windows_mic()
         except Exception as e:
             print("restore mic:", e)
         if self.tray:
@@ -2393,8 +2475,13 @@ CHANGELOG = {
             "• 10 new presets: Auto-tune (one note), Auto-tune robot, Auto-tune singer,\n"
             "   Auto-tune chipmunk, Crowd, Small group, Stadium crowd, Angry mob, Choir,\n"
             "   Chipmunk army",
+    "1.15": "• Built-in player now uses VB-Cable only (the Sonar route didn't carry your voice)\n"
+            "• If the app had switched your Windows mic to Sonar, it switches it back\n"
+            "• Each Windows mic role (normal + calls) is saved and put back separately\n"
+            "• New: Playback & virtual mic → \"Which apps miss my sounds?\" lists apps (like\n"
+            "   Discord) still reading your real mic directly, so you know what to set to Default",
     "1.14": "• Soundpad isn't needed any more: the app plays your sounds itself, into a\n"
-            "   virtual mic (SteelSeries Sonar or VB-Cable) and your headphones\n"
+            "   virtual mic (VB-Cable) and your headphones\n"
             "• It can make the virtual mic your Windows mic, so Discord, games and every\n"
             "   app on \"Default\" hear your sounds with no setup\n"
             "• No virtual mic? More ▾ → Playback & virtual mic → one-click VB-Cable setup\n"
@@ -3937,12 +4024,11 @@ def _release(obj):
 
 # ======================================================================= built-in player
 # Plays clips itself (no Soundpad needed): to your headphones and into a virtual microphone
-# that Discord / games use. Sonar's virtual mic already carries your real voice; with a plain
-# virtual cable (VB-Cable) the app forwards your real mic into it as well.
+# that Discord / games use (VB-Cable). The app passes your real mic into the cable as well, so the
+# cable carries your voice + your sounds.
 
 VIRTUAL_MICS = [
     # (name, playback side contains, recording side contains, already carries your real mic)
-    ("SteelSeries Sonar", "sonar - microphone", "sonar - microphone", True),
     ("VB-Cable", "cable input", "cable output", False),
     ("VB-Cable A", "cable-a input", "cable-a output", False),
     ("VB-Cable B", "cable-b input", "cable-b output", False),
@@ -4332,6 +4418,56 @@ class Player:
         if len(y) < need:
             y = np.concatenate([y, np.zeros(need - len(y), np.float32)])
         return np.repeat(y[:, None], ch, axis=1)
+
+
+def mic_sessions():
+    """[(mic name, pid, exe, active?)] - which programs have used / are using each recording device."""
+    def work():
+        enum, coll, out = _mm_enum(), c_void_p(), []
+        try:
+            _vcall(enum, 3, (c_int, c_ulong, POINTER(c_void_p)), 1, 1, byref(coll))
+            n = c_uint()
+            _vcall(coll, 3, (POINTER(c_uint),), byref(n))
+            for i in range(n.value):
+                dev = c_void_p()
+                _vcall(coll, 4, (c_uint, POINTER(c_void_p)), i, byref(dev))
+                mgr, se = c_void_p(), c_void_p()
+                try:
+                    name = _mm_name(dev)
+                    _vcall(dev, 3, (POINTER(GUID), c_ulong, c_void_p, POINTER(c_void_p)),
+                           byref(_guid("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}")), 0x17, None, byref(mgr))
+                    _vcall(mgr, 5, (POINTER(c_void_p),), byref(se))
+                    cnt = c_int()
+                    _vcall(se, 3, (POINTER(c_int),), byref(cnt))
+                    for j in range(cnt.value):
+                        ctl, c2 = c_void_p(), c_void_p()
+                        try:
+                            _vcall(se, 4, (c_int, POINTER(c_void_p)), j, byref(ctl))
+                            _vcall(ctl, 0, (POINTER(GUID), POINTER(c_void_p)),
+                                   byref(_guid("{bfb7ff88-7239-4fc9-8fa2-07c950be9c6d}")), byref(c2))
+                            st = c_int()
+                            _vcall(c2, 3, (POINTER(c_int),), byref(st))
+                            pid = c_ulong()
+                            _vcall(c2, 14, (POINTER(c_ulong),), byref(pid))
+                            if st.value != 2:                       # not "expired"
+                                out.append((name, pid.value, st.value == 1))
+                        except OSError:
+                            pass
+                        finally:
+                            _release(c2)
+                            _release(ctl)
+                except OSError:
+                    pass
+                finally:
+                    _release(se)
+                    _release(mgr)
+                    _release(dev)
+        finally:
+            _release(coll)
+            _release(enum)
+        return out
+    names = {pid: exe for pid, _, exe in list_processes()}
+    return [(dev, pid, names.get(pid, ""), active) for dev, pid, active in _in_com_thread(work)]
 
 
 def record_device(name, seconds):
