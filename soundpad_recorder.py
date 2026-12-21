@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.16"        # bump this before running make_update.py
+VERSION = "1.17"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -57,7 +57,7 @@ DEFAULTS = {
     "rec_start_key": "f6",           # manual recording (same key for both = toggle)
     "rec_stop_key": "f7",
     "rec_max_seconds": 300,
-    "stop_all_key": "f8",            # stops whatever is playing
+    "stop_all_key": "f8",            # stops whatever Soundpad is playing
     "save_dir": os.path.join(documents_dir(), "Soundpad Recordings"),
     "seen_help": False,
     "auto_update_check": True,       # look for a newer GitHub release at startup
@@ -70,15 +70,6 @@ DEFAULTS = {
     "notify_sound": True,            # short chime when a clip is saved
     "play_on_mic": True,             # send to Soundpad's mic output (others hear it)
     "play_on_speakers": True,        # also hear it yourself
-    "player": "auto",                # "auto" (built-in when a virtual mic exists) | "builtin" | "soundpad"
-    "vmic_everywhere": False,        # the virtual mic is Windows' default mic (every app hears sounds)
-    "vmic_asked": False,             # asked once whether to do that
-    "vmic_prev_default": "",         # the default mic before that (put back when switched off)
-    "vmic_prev_roles": {},           # {"0"/"1"/"2": device id} - each Windows mic role before the switch
-    "real_mic": "",                  # your real mic, passed through into a virtual cable
-    "vol_me": 100,                   # % - sounds in your headphones
-    "listen_device": "",             # where YOU hear sounds ("" = whatever Windows' speaker is)
-    "vol_mic": 100,                  # % - sounds others hear
     "hotkey_pool": [f"ctrl+alt+{k}" for k in "1234567890qwertyuiopasdfghjklzxcvbnm"],
     "clips": [],                     # [{"path":..., "title":..., "hotkey":...}]
 }
@@ -108,22 +99,6 @@ def save_state(st):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, indent=2)
     os.replace(tmp, STATE_FILE)
-
-
-# ------------------------------------------------------------------------ audio library
-# PortAudio's start-up / shut-down isn't thread-safe and several threads use it (recorder,
-# built-in player, clip editor): starting two at once crashes the whole app. One lock for all.
-_PA_LOCK = threading.Lock()
-
-
-def new_pyaudio():
-    with _PA_LOCK:
-        return pyaudio.PyAudio()
-
-
-def end_pyaudio(inst):
-    with _PA_LOCK:
-        inst.terminate()
 
 
 # ------------------------------------------------------------------------ soundpad
@@ -269,7 +244,7 @@ class ReplayBuffer:
         """Start capturing. Returns (label, colour) for the status line.
         Raises AppNotRunning when set to record only an app that isn't open."""
         self.close()
-        self.pa = new_pyaudio()
+        self.pa = pyaudio.PyAudio()
         dev = self.pa.get_default_wasapi_loopback()
         self.dev_name = dev["name"].replace(" [Loopback]", "")
         mode, app = self.active = tuple(self.source_fn())
@@ -327,18 +302,18 @@ class ReplayBuffer:
             self.stream = None
         if self.pa:
             try:
-                end_pyaudio(self.pa)
+                self.pa.terminate()
             except Exception:
                 pass
             self.pa = None
 
     def default_device_changed(self):
         """Cheap check using a throwaway PyAudio (device list is cached per instance)."""
-        pa = new_pyaudio()
+        pa = pyaudio.PyAudio()
         try:
             name = pa.get_default_wasapi_loopback()["name"].replace(" [Loopback]", "")
         finally:
-            end_pyaudio(pa)
+            pa.terminate()
         return name != self.dev_name
 
     @property
@@ -383,15 +358,6 @@ class App:
         self._closing = False
         self.meta = {}             # path -> (mtime, (seconds, added)) for the Length / Added columns
         self.sp_keys = []          # [(label, {key ids})] hotkeys Soundpad itself uses
-        self.sp_ok = False         # Soundpad answered the last check
-        self.vmic = None           # virtual mic found on this PC (see find_virtual_mic)
-        try:
-            self.vmic = find_virtual_mic()
-        except Exception as e:
-            print("virtual mic check:", e)
-        self.player = Player(on_error=lambda m: self.set_status(m, "orange"))
-        self.undo_sonar_route()
-        self.apply_player()
 
         try:  # own taskbar identity, so Windows shows our icon rather than Python's
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SoundpadRecorder.App")
@@ -432,10 +398,7 @@ class App:
             enable_file_drop(self.root, lambda paths: self.ui_q.put(("import", paths)))
         except Exception as e:
             print("No drag & drop:", e)
-        if self.player_mode() == "soundpad":
-            threading.Thread(target=self.ensure_soundpad, daemon=True).start()
-        else:
-            self.root.after(1500, self.startup_vmic)
+        threading.Thread(target=self.ensure_soundpad, daemon=True).start()
         if not self.st.get("seen_help"):
             self.root.after(400, self.show_help)
         if os.environ.get("SPR_UPDATED"):
@@ -645,9 +608,6 @@ class App:
     def more_menu(self, button):
         m = tk.Menu(self.root, tearoff=0)
         m.add_command(label="Import audio files...", command=self.import_dialog)
-        m.add_command(label="Import my Soundpad sounds (with hotkeys)...", command=self.import_from_soundpad)
-        m.add_separator()
-        m.add_command(label="Playback & virtual mic...", command=self.playback_dialog)
         m.add_separator()
         m.add_command(label="Check for updates online", command=lambda: self.check_online(silent=False))
         m.add_command(label="Install update from file...", command=self.install_update_dialog)
@@ -724,16 +684,16 @@ class App:
             f"  {keyname(s['clip_a_key'])}  =  save the last {s['clip_a_seconds']} seconds\n"
             f"  {keyname(s['clip_b_key'])}  =  save the last {s['clip_b_seconds']} seconds\n"
             f"  {keyname(s['rec_start_key'])} / {keyname(s['rec_stop_key'])}  =  manual record start / stop\n"
-            f"  {keyname(s['stop_all_key'])}  =  stop the sound that's playing\n\n"
+            f"  {keyname(s['stop_all_key'])}  =  stop whatever Soundpad is playing\n\n"
             "Right-click a clip to play, edit (trim / volume / fades), rename, change its hotkey or delete it. "
             "Shift/Ctrl+click (or Ctrl+A) to select several and delete them at once.\n\n"
             "Got sound files already? Drag them onto the window (or Import audio...).\n"
             "Closing the window keeps the app in the tray so hotkeys still work.\n\n"
             "Want a desktop shortcut? More ▾ → Create desktop shortcut.\n\n"
-            "Each saved clip gets its own hotkey (Ctrl+Alt+1, Ctrl+Alt+2, ...). Press it to play "
-            "the clip through your mic in Discord / games.\n\n"
-            "The app plays sounds itself through a virtual mic (VB-Cable) - "
-            "see More ▾ → Playback & virtual mic. No virtual mic? It uses Soundpad instead.\n"
+            "Each saved clip is added to Soundpad automatically and gets its own "
+            "hotkey (Ctrl+Alt+1, Ctrl+Alt+2, ...). Press it to play the clip through "
+            "your mic in Discord / games.\n\n"
+            "Needs: Soundpad (Steam) running, and Soundpad set up as your mic as usual.\n"
             "Tip: if hotkeys don't work while a game is focused, right-click the app "
             "and 'Run as administrator'.\n\n"
             f"Clips are saved to:\n{s['save_dir']}"))
@@ -797,9 +757,7 @@ class App:
         self.status_lbl = tk.Label(top, textvariable=self.status, font=("Segoe UI", 13, "bold"),
                                    bg=C["bg"], fg=C["fg"])
         self.status_lbl.pack(side="left")
-        sp_lbl = ttk.Label(top, textvariable=self.sp_status, foreground=C["muted"], cursor="hand2")
-        sp_lbl.pack(side="right")
-        sp_lbl.bind("<Button-1>", lambda e: self.playback_dialog())
+        ttk.Label(top, textvariable=self.sp_status, foreground=C["muted"]).pack(side="right")
 
         self.banner = tk.Frame(self.root, bg=C["banner_bg"], pady=4)   # shown when an update exists
         mid = ttk.Frame(self.root, padding=(8, 0))
@@ -1104,8 +1062,6 @@ class App:
                     self.import_files(msg[1])
                 elif kind == "show":
                     self.show_window()
-                elif kind == "call":
-                    msg[1]()
                 elif kind == "notify":
                     self.notify(*msg[1:])
                 elif kind == "quit":
@@ -1139,17 +1095,9 @@ class App:
                 ok = True
             except Exception:
                 xml, ok = "", False
-            self.sp_ok = ok
+            self.ui_q.put(("sp", "Soundpad: connected ✓" if ok else "Soundpad: NOT running ✗"))
             try:
-                vm = find_virtual_mic()
-                if vm != self.vmic:
-                    self.vmic = vm
-                    self.apply_player()
-            except Exception as e:
-                print("virtual mic check:", e)
-            self.ui_q.put(("sp", self.player_text()))
-            try:
-                keys = soundpad_hotkeys(xml)        # (Soundpad closed: just its saved global keys)
+                keys = soundpad_hotkeys(xml) if ok else self.sp_keys
                 if keys != self.sp_keys:
                     self.sp_keys = keys
                     self.ui_q.put(("refresh",))
@@ -1180,7 +1128,7 @@ class App:
         else:
             add(s["rec_start_key"], lambda: self.audio_q.put(self.start_manual))
             add(s["rec_stop_key"], lambda: self.audio_q.put(self.stop_manual))
-        add(s["stop_all_key"], self.stop_playback)
+        add(s["stop_all_key"], lambda: threading.Thread(target=self.safe(self.sp.stop), daemon=True).start())
         for c in s["clips"]:
             if c.get("hotkey"):
                 path = c["path"]
@@ -1274,11 +1222,6 @@ class App:
         save_state(self.st)
         self.ui_q.put(("hotkeys",))
         self.ui_q.put(("refresh",))
-        if self.player_mode() == "builtin":
-            self.set_status(f"Saved {secs:.1f}s  [{(hotkey or 'no hotkey').upper()}]", "green")
-            if self.sp_ok:                       # Soundpad open anyway: keep its list in step
-                threading.Thread(target=self.safe(lambda: self.sp.add(path)), daemon=True).start()
-            return hotkey, True
         try:
             self.sp.add(path)
             self.set_status(f"Saved {secs:.1f}s → Soundpad  [{(hotkey or 'no hotkey').upper()}]", "green")
@@ -1290,18 +1233,7 @@ class App:
         return hotkey, sp_ok
 
     # ----------------------------------------------------------- playing
-    def stop_playback(self):
-        self.player.stop()
-        if self.player_mode() == "soundpad" or self.sp_ok:
-            threading.Thread(target=self.safe(self.sp.stop), daemon=True).start()
-
     def play_path(self, path):
-        if self.player_mode() == "builtin":
-            try:
-                self.player.play(path, self.st["play_on_speakers"], self.st["play_on_mic"])
-            except Exception as e:
-                self.set_status(f"Play failed: {e}", "orange")
-            return
         try:
             idx = self.sp.index_of(path)
             if idx is None:            # removed from Soundpad (or never added) -> re-add
@@ -1460,7 +1392,7 @@ class App:
                  ("clip_b_key", "Save last clip B"),
                  ("rec_start_key", "Manual record: START"),
                  ("rec_stop_key", "Manual record: STOP"),
-                 ("stop_all_key", "Stop playback")]
+                 ("stop_all_key", "Stop Soundpad playback")]
 
     def pause_hotkeys(self):
         """Unhook every hotkey (so pressing keys while rebinding triggers nothing)."""
@@ -1483,28 +1415,19 @@ class App:
             self.root.after(0, lambda: on_done(None if combo == "esc" else combo))
         threading.Thread(target=work, daemon=True).start()
 
-    def change_keys(self, tab="general"):
+    def change_keys(self):
         win = tk.Toplevel(self.root)
         win.withdraw()                 # build hidden, then show with a dark title bar
         win.title("Settings")
         win.resizable(False, False)
         win.transient(self.root)
-        nb = ttk.Notebook(win)
-        nb.grid(row=0, column=0, padx=8, pady=(8, 0), sticky="nswe")
-        gen = ttk.Frame(nb)
-        pbk = ttk.Frame(nb)
-        nb.add(gen, text="  General  ")
-        nb.add(pbk, text="  Playback & virtual mic  ")
-        pb_save = self.build_playback_panel(pbk, win)
-        if tab == "playback":
-            nb.select(pbk)
         pending = {k: self.st.get(k) or "" for k, _ in self.BASE_KEYS}
         buttons = {}
         busy = {"key": None}
         toggle = tk.BooleanVar(value=bool(pending["rec_start_key"]) and
                                pending["rec_start_key"] == pending["rec_stop_key"])
 
-        keys_box = ttk.LabelFrame(gen, text="Hotkeys  (click a button, then press the keys you want)",
+        keys_box = ttk.LabelFrame(win, text="Hotkeys  (click a button, then press the keys you want)",
                                   padding=8)
         keys_box.grid(row=0, column=0, padx=10, pady=(10, 4), sticky="we")
 
@@ -1571,7 +1494,7 @@ class App:
                         variable=toggle, command=refresh_buttons).grid(
             row=len(self.BASE_KEYS), column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        len_box = ttk.LabelFrame(gen, text="Clip lengths (seconds)", padding=8)
+        len_box = ttk.LabelFrame(win, text="Clip lengths (seconds)", padding=8)
         len_box.grid(row=1, column=0, padx=10, pady=4, sticky="we")
         secs = {}
         for c, (k, label) in enumerate([("clip_a_seconds", "Clip A"), ("clip_b_seconds", "Clip B")]):
@@ -1580,7 +1503,7 @@ class App:
             ttk.Spinbox(len_box, from_=1, to=120, width=5, textvariable=v).grid(row=0, column=c * 2 + 1)
             secs[k] = v
 
-        src_box = ttk.LabelFrame(gen, text="What to record", padding=8)
+        src_box = ttk.LabelFrame(win, text="What to record", padding=8)
         src_box.grid(row=2, column=0, padx=10, pady=4, sticky="we")
         src = tk.StringVar(value=self.st.get("rec_source", "all"))
         app_var = tk.StringVar(value=self.st.get("rec_app", ""))
@@ -1610,7 +1533,7 @@ class App:
                   ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         folder = tk.StringVar(value=self.st["save_dir"])
-        fr = ttk.LabelFrame(gen, text="Save folder", padding=8)
+        fr = ttk.LabelFrame(win, text="Save folder", padding=8)
         fr.grid(row=3, column=0, padx=10, pady=4, sticky="we")
         ttk.Label(fr, textvariable=folder, width=48).pack(side="left")
 
@@ -1668,10 +1591,9 @@ class App:
                 self.buffer.keep = self.keep_seconds()
             self.update_keys_label()
             self.refresh_list()
-            pb_save()
             close()
 
-        opts = ttk.Frame(gen)
+        opts = ttk.Frame(win)
         opts.grid(row=4, column=0, padx=12, pady=(4, 0), sticky="w")
         auto_upd = tk.BooleanVar(value=self.st.get("auto_update_check", True))
         to_tray = tk.BooleanVar(value=self.st.get("close_to_tray", True))
@@ -1692,7 +1614,7 @@ class App:
             ttk.Checkbutton(opts, text=text, variable=var).pack(anchor="w", pady=1)
 
         bottom = ttk.Frame(win, padding=(10, 6, 10, 10))
-        bottom.grid(row=1, column=0, sticky="we")
+        bottom.grid(row=5, column=0, sticky="we")
         ttk.Button(bottom, text="Reset to defaults", command=reset).pack(side="left")
         ttk.Button(bottom, text="Cancel", command=close).pack(side="right")
         ttk.Button(bottom, text="Save", command=save).pack(side="right", padx=6)
@@ -1847,455 +1769,8 @@ class App:
                 self.ui_q.put(("error", "Some files couldn't be imported:\n\n" + "\n".join(failed[:10])))
         threading.Thread(target=work, daemon=True).start()
 
-    # ----------------------------------------------------------- built-in player
-    def player_mode(self):
-        p = self.st.get("player", "auto")
-        if p == "auto":
-            return "builtin" if self.vmic else "soundpad"
-        return p
-
-    def undo_sonar_route(self):
-        """v1.14 could make SteelSeries Sonar's virtual mic the Windows mic. That route is gone
-        (Sonar doesn't always carry your voice) - put the Windows mic back once."""
-        if not self.st.get("vmic_everywhere"):
-            return
-        try:
-            cur = default_endpoint(1)[1]
-            if "sonar - microphone" in cur.lower():
-                prev = self.st.get("vmic_prev_default")
-                if prev and prev in {i for i, _ in audio_endpoints(1)}:
-                    set_default_mic(prev, roles=(0, 1))
-                self.st["vmic_everywhere"] = False
-                self.st["vmic_asked"] = False
-                save_state(self.st)
-            elif not self.vmic:
-                self.st["vmic_everywhere"] = False
-                save_state(self.st)
-        except Exception as e:
-            print("undo sonar:", e)
-
-    def real_mic_name(self):
-        vm = self.vmic
-        name = self.st.get("real_mic") or ""
-        if not name:
-            try:
-                name = default_endpoint(1)[1]
-            except Exception:
-                name = ""
-        if vm and name == vm["rec_name"]:
-            return None                        # the default mic IS the cable - nothing real to pass on
-        return name or None
-
-    def apply_player(self):
-        vm = self.vmic if self.player_mode() == "builtin" else None
-        fwd = self.real_mic_name() if vm and not vm["has_mic"] else None
-        self.player.configure(vm["play_name"] if vm else None, fwd,
-                              self.st.get("vol_me", 100) / 100, self.st.get("vol_mic", 100) / 100,
-                              self.listen_device())
-
-    def listen_device(self):
-        """Chosen speakers if they still exist, else None (= follow Windows' speaker)."""
-        name = self.st.get("listen_device") or ""
-        if not name:
-            return None
-        try:
-            if name in {n for _, n in audio_endpoints(0)}:
-                return name
-        except Exception:
-            return None
-        return None
-
-    def player_text(self):
-        if self.player_mode() == "soundpad":
-            return "Soundpad: connected ✓" if self.sp_ok else "Soundpad: NOT running ✗"
-        if self.vmic:
-            return f"Sounds → {self.vmic['name']} mic ✓"
-        return "Built-in player: no virtual mic - only you hear sounds ⚠"
-
-    def startup_vmic(self):
-        """Built-in player on: re-apply 'every app hears it', or offer it once."""
-        vm = self.vmic
-        if not vm or self._closing:
-            return
-        try:
-            cur = default_endpoint(1)[0]
-        except Exception:
-            return
-        if self.st.get("vmic_everywhere"):
-            if cur != vm["rec_id"]:
-                self.set_everywhere(True, quiet=True)
-            return
-        if cur == vm["rec_id"] or self.st.get("vmic_asked"):
-            return
-        self.st["vmic_asked"] = True
-        save_state(self.st)
-        if messagebox.askyesno(APP_NAME, (
-                f"Sounds you play now go into the {vm['name']} virtual mic.\n\n"
-                f"Make \"{vm['rec_name']}\" your Windows microphone, so Discord, games and every other "
-                "app set to \"Default\" hear your sounds without any setup?\n\n"
-                + ("Your voice still goes through as normal." if vm["has_mic"] else
-                   "The app passes your real mic through, so people still hear you while the app is open "
-                   "(closing the app gives Windows your normal mic back).")
-                + "\n\nYou can switch this off any time in More ▾ → Playback & virtual mic.")):
-            self.set_everywhere(True)
-
-    def set_everywhere(self, on, quiet=False):
-        vm = self.vmic
-        try:
-            if on:
-                if not vm:
-                    raise RuntimeError("no virtual mic found")
-                roles = dict(self.st.get("vmic_prev_roles") or {})
-                for role in (0, 1, 2):
-                    rid, rname = default_endpoint(1, role)
-                    if rid and rid != vm["rec_id"]:
-                        roles[str(role)] = rid
-                        if role == 0:
-                            self.st["vmic_prev_default"] = rid
-                            self.st["real_mic"] = rname
-                self.st["vmic_prev_roles"] = roles
-                set_default_mic(vm["rec_id"])
-            else:
-                self.restore_windows_mic()
-            self.st["vmic_everywhere"] = bool(on)
-            save_state(self.st)
-            self.apply_player()
-            if not quiet:
-                self.set_status(("Every app now hears your sounds ✓" if on else
-                                 "Windows mic set back to your normal one"), "green")
-                if on:
-                    self.root.after(1500, self.warn_direct_mic_users)
-        except Exception as e:
-            self.set_status(f"Couldn't change the Windows mic: {e}", "orange")
-
-    def restore_windows_mic(self):
-        """Give Windows back the mic(s) it had before the virtual mic took over (each role)."""
-        have = {i for i, _ in audio_endpoints(1)}
-        roles = self.st.get("vmic_prev_roles") or {}
-        if not roles and self.st.get("vmic_prev_default"):
-            roles = {"0": self.st["vmic_prev_default"], "1": self.st["vmic_prev_default"],
-                     "2": self.st["vmic_prev_default"]}
-        for role, rid in roles.items():
-            if rid in have:
-                set_default_mic(rid, roles=(int(role),))
-
-    def direct_mic_users(self):
-        """[(app, mic)] - apps that read a real mic directly, so they'd miss the sounds."""
-        vm = self.vmic
-        if not vm:
-            return []
-        me = os.getpid()
-        out = []
-        for dev, pid, exe, state in mic_sessions():
-            if pid in (0, me) or dev == vm["rec_name"] or not exe:
-                continue
-            if exe.lower() in ("audiodg.exe", "svchost.exe", "soundpad recorder.exe", "soundpad.exe", "python.exe", "pythonw.exe"):
-                continue
-            if (exe, dev) not in out:
-                out.append((exe, dev))
-        return out
-
-    def warn_direct_mic_users(self, parent=None, quiet_if_none=True):
-        try:
-            users = self.direct_mic_users()
-        except Exception as e:
-            print("mic users:", e)
-            return
-        if not users:
-            if not quiet_if_none:
-                messagebox.showinfo(APP_NAME, "No app is reading a mic directly - everything on \"Default\" "
-                                    "gets your voice + sounds ✓", parent=parent)
-            return
-        lines = "\n".join(f"  • {exe.replace('.exe', '')}  →  {dev}" for exe, dev in users[:8])
-        messagebox.showwarning(APP_NAME, (
-            "These apps read your mic directly, so they hear your voice but NOT your sounds:\n\n"
-            f"{lines}\n\n"
-            "Fix it once in each app: set its microphone / input device to \"Default\" "
-            f"(or to \"{self.vmic['rec_name']}\").\n\n"
-            "Discord: Settings → Voice & Video → Input Device → Default.\n"
-            "(If an app was open before, it may need a restart to notice.)"), parent=parent)
-
-    def playback_dialog(self):
-        self.change_keys(tab="playback")
-
-    def build_playback_panel(self, panel, win):
-        """The Playback & virtual mic tab of Settings. Returns its save function."""
-        pad = dict(padx=10, pady=4, sticky="we")
-
-        box = ttk.LabelFrame(panel, text="Who plays your sounds", padding=8)
-        box.grid(row=0, column=0, **pad)
-        mode = tk.StringVar(value=self.st.get("player", "auto"))
-        for r, (val, text) in enumerate([
-                ("auto", "Automatic - this app if there's a virtual mic, otherwise Soundpad"),
-                ("builtin", "Always this app (no Soundpad needed)"),
-                ("soundpad", "Always Soundpad (the old way)")]):
-            ttk.Radiobutton(box, text=text, value=val, variable=mode).grid(row=r, column=0, sticky="w")
-
-        vbox = ttk.LabelFrame(panel, text="Virtual mic (how Discord and games hear your sounds)", padding=8)
-        vbox.grid(row=1, column=0, **pad)
-        info = ttk.Label(vbox, justify="left")
-        info.grid(row=0, column=0, columnspan=3, sticky="w")
-        every = tk.BooleanVar(value=bool(self.st.get("vmic_everywhere")))
-        every_cb = ttk.Checkbutton(vbox, variable=every,
-                                   text="Make it the Windows mic, so every app set to \"Default\" hears your sounds")
-        every_cb.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        setup_btn = ttk.Button(vbox, text="Set up a virtual mic (VB-Cable)...",
-                               command=lambda: (win.destroy(), self.setup_vbcable()))
-        test_btn = ttk.Button(vbox, text="▶ Test what others hear", command=lambda: self.mic_test(win))
-        fwd_row = ttk.Frame(vbox)
-        ttk.Label(fwd_row, text="Your real mic (passed through):").pack(side="left")
-        try:
-            mics = [n for _, n in audio_endpoints(1) if not self.vmic or n != self.vmic["rec_name"]]
-        except Exception:
-            mics = []
-        real = tk.StringVar(value=self.st.get("real_mic") or (self.real_mic_name() or ""))
-        ttk.Combobox(fwd_row, textvariable=real, values=mics, state="readonly", width=44).pack(side="left", padx=6)
-        vm = self.vmic
-        if vm:
-            info.config(text=f"Found: {vm['rec_name']}  ✓\n"
-                             "This app passes your real mic into it, so people hear you and your sounds.")
-            fwd_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
-            brow = ttk.Frame(vbox)
-            brow.grid(row=3, column=0, sticky="w", pady=(8, 0))
-            test_btn = ttk.Button(brow, text="▶ Test what others hear", command=lambda: self.mic_test(win))
-            test_btn.pack(side="left")
-            ttk.Button(brow, text="Which apps miss my sounds?",
-                       command=lambda: self.warn_direct_mic_users(win, quiet_if_none=False)).pack(side="left", padx=6)
-        else:
-            info.config(text="No virtual mic found on this PC.\n"
-                             "Without one only you hear the sounds (or use Soundpad). One click sets one up:")
-            every_cb.config(state="disabled")
-            setup_btn.grid(row=2, column=0, sticky="w", pady=(6, 0))
-        ttk.Label(vbox, foreground=C["muted"], justify="left", text=(
-            "Apps where you picked a specific mic by hand (e.g. Discord → Voice → Input Device) need that\n"
-            "set to \"Default\" or to the virtual mic once.")).grid(row=4, column=0, columnspan=3, sticky="w",
-                                                                    pady=(8, 0))
-
-        lbox = ttk.LabelFrame(panel, text="Where you hear sounds", padding=8)
-        lbox.grid(row=2, column=0, **pad)
-        DEFAULT_OUT = "Windows default speaker"
-        try:
-            outs = [n for _, n in audio_endpoints(0) if not self.vmic or n != self.vmic["play_name"]]
-        except Exception:
-            outs = []
-        try:
-            cur_out = default_endpoint(0)[1]
-        except Exception:
-            cur_out = ""
-        listen = tk.StringVar(value=self.st.get("listen_device") or DEFAULT_OUT)
-        ttk.Label(lbox, text="Listen on:").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(lbox, textvariable=listen, values=[DEFAULT_OUT] + outs, state="readonly",
-                     width=48).grid(row=0, column=1, padx=6, sticky="w")
-        ttk.Label(lbox, foreground=C["muted"], text=(
-            f"Windows default follows your speaker setting (now: {cur_out or 'unknown'})")
-                  ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
-
-        obox = ttk.LabelFrame(panel, text="Sound volume", padding=8)
-        obox.grid(row=3, column=0, **pad)
-        vols = {}
-        for r, (k, text) in enumerate([("vol_mic", "Others hear"), ("vol_me", "You hear")]):
-            ttk.Label(obox, text=text, width=12).grid(row=r, column=0, sticky="w")
-            v = tk.DoubleVar(value=self.st.get(k, 100))
-            lbl = ttk.Label(obox, width=5)
-            ttk.Scale(obox, from_=0, to=150, variable=v, length=260,
-                      command=lambda val, l=lbl: l.config(text=f"{float(val):.0f}%")).grid(row=r, column=1, padx=6)
-            lbl.grid(row=r, column=2)
-            lbl.config(text=f"{v.get():.0f}%")
-            vols[k] = v
-        on_mic = tk.BooleanVar(value=self.st.get("play_on_mic", True))
-        on_me = tk.BooleanVar(value=self.st.get("play_on_speakers", True))
-        ttk.Checkbutton(obox, text="Others hear sounds", variable=on_mic).grid(row=2, column=0, columnspan=2,
-                                                                             sticky="w", pady=(6, 0))
-        ttk.Checkbutton(obox, text="I hear sounds too", variable=on_me).grid(row=3, column=0, columnspan=2,
-                                                                           sticky="w")
-
-        def save():
-            self.st["player"] = mode.get()
-            for k, v in vols.items():
-                self.st[k] = int(round(v.get()))
-            self.st["play_on_mic"], self.st["play_on_speakers"] = on_mic.get(), on_me.get()
-            if real.get():
-                self.st["real_mic"] = real.get()
-            self.st["listen_device"] = "" if listen.get() == DEFAULT_OUT else listen.get()
-            save_state(self.st)
-            if bool(every.get()) != bool(self.st.get("vmic_everywhere")):
-                self.set_everywhere(every.get())
-            self.apply_player()
-            self.sp_status.set(self.player_text())
-            if self.player_mode() == "soundpad":
-                threading.Thread(target=self.ensure_soundpad, daemon=True).start()
-        return save
-        self.playback_win = win
-
-    def mic_test(self, parent):
-        vm = self.vmic
-        if not vm:
-            return
-        i = self.selected()
-        clip = self.st["clips"][i]["path"] if i is not None else None
-        if not messagebox.askokcancel("Test what others hear", (
-                "For 5 seconds the app records the virtual mic - exactly what Discord / games get - "
-                + ("while playing the selected clip into it. " if clip else "")
-                + "Say something during the test.\n\nThen it plays the recording back to you."), parent=parent):
-            return
-        self.set_status("Testing... say something!", "red")
-
-        def work():
-            try:
-                if clip:
-                    self.player.play(clip, to_me=False, to_mic=True)
-                audio, rate = record_device(vm["rec_name"], 5.0)
-                self.player.stop()
-                lvl = float(np.sqrt(np.mean(audio.astype(np.float32) ** 2))) if audio.size else 0.0
-                self.set_status("Playing back what others heard..." if lvl > 30 else
-                                "Others heard silence - check \"Your real mic\" in Playback & virtual mic",
-                                "green" if lvl > 30 else "orange")
-                self.player.play_audio(audio, rate, to_me=True, to_mic=False)
-            except Exception as e:
-                self.set_status(f"Test failed: {e}", "orange")
-        threading.Thread(target=work, daemon=True).start()
-
-    def setup_vbcable(self):
-        if not messagebox.askyesno("Set up a virtual mic", (
-                "This downloads VB-Cable - a free virtual microphone made by VB-Audio - from vb-audio.com "
-                "and starts its installer.\n\n"
-                "1. Windows asks for permission - click Yes.\n"
-                "2. In the VB-Cable window click \"Install Driver\".\n"
-                "3. Come back here - the app finds it by itself (some PCs need a restart first).\n\n"
-                "VB-Cable is donationware: free to use, donations welcome at vb-audio.com.\n\nContinue?")):
-            return
-        self.set_status("Downloading VB-Cable...", "black")
-
-        def work():
-            try:
-                import tempfile
-                import urllib.request
-                import zipfile
-                d = tempfile.mkdtemp(prefix="vbcable_")
-                zpath = os.path.join(d, "vbcable.zip")
-                req = urllib.request.Request(VBCABLE_URL, headers={"User-Agent": f"SoundpadRecorder/{VERSION}"})
-                with urllib.request.urlopen(req, timeout=60) as r, open(zpath, "wb") as f:
-                    f.write(r.read())
-                with zipfile.ZipFile(zpath) as z:
-                    z.extractall(d)
-                exe_name = "VBCABLE_Setup_x64.exe" if sys.maxsize > 2 ** 32 or os.environ.get(
-                    "PROCESSOR_ARCHITEW6432") else "VBCABLE_Setup.exe"
-                exe = next((os.path.join(root, f) for root, _, fs in os.walk(d) for f in fs
-                            if f.lower() == exe_name.lower()), None)
-                if not exe:
-                    raise RuntimeError("the download didn't contain the installer")
-                ok, signer = authenticode_signer(exe)
-                if not ok:
-                    raise RuntimeError("the installer's digital signature isn't valid - not running it")
-                self.ui_q.put(("call", lambda: self._run_vbcable(exe, signer)))
-            except Exception as e:
-                self.set_status(f"VB-Cable setup failed: {e}", "orange")
-        threading.Thread(target=work, daemon=True).start()
-
-    def _run_vbcable(self, exe, signer):
-        if not re.search(r"vb-audio|burel", signer, re.I) and not messagebox.askyesno(
-                APP_NAME, f"The installer is signed by:\n\n{signer}\n\nRun it?"):
-            return
-        r = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, None, os.path.dirname(exe), 1)
-        if r <= 32:
-            self.set_status("VB-Cable installer didn't start (permission refused?)", "orange")
-            return
-        self.set_status("Finish the VB-Cable installer - the app is watching for it...", "black")
-        self.st["vmic_asked"] = False
-        save_state(self.st)
-        end = time.monotonic() + 300
-
-        def watch():
-            while time.monotonic() < end and not self._closing:
-                time.sleep(3)
-                try:
-                    vm = find_virtual_mic()
-                except Exception:
-                    vm = None
-                if vm:
-                    self.ui_q.put(("call", lambda: self._vbcable_found(vm)))
-                    return
-            self.set_status("VB-Cable not found yet - if it said 'restart', restart the PC", "orange")
-        threading.Thread(target=watch, daemon=True).start()
-
-    def _vbcable_found(self, vm):
-        self.vmic = vm
-        if self.st.get("player") == "soundpad":
-            self.st["player"] = "auto"
-        self.st["vmic_asked"] = False
-        save_state(self.st)
-        if messagebox.askyesno(APP_NAME, f"{vm['rec_name']} is ready ✓\n\n"
-                               "Restart Soundpad Recorder now to start using it?"):
-            self.self_restart()
-
-    def import_from_soundpad(self):
-        try:
-            xml = self.sp.send("GetSoundlist()", retries=2)
-        except Exception:
-            messagebox.showinfo(APP_NAME, "Open Soundpad first, then try again.\n\n"
-                                "(This copies every sound in your Soundpad list - with its hotkey - into this "
-                                "app, so you don't need Soundpad afterwards.)")
-            return
-        entries = soundpad_sound_entries(xml)
-        known = {os.path.normcase(os.path.abspath(c.get("source") or c["path"])) for c in self.st["clips"]}
-        todo = [e for e in entries if e[0] and os.path.normcase(os.path.abspath(e[0])) not in known]
-        missing = [e for e in todo if not os.path.exists(e[0])]
-        todo = [e for e in todo if os.path.exists(e[0])]
-        if not todo:
-            messagebox.showinfo(APP_NAME, "Nothing new to import from Soundpad"
-                                + (f" ({len(missing)} sound files no longer exist)." if missing else "."))
-            return
-        if not messagebox.askyesno(APP_NAME, (
-                f"Import {len(todo)} sound{'s' if len(todo) != 1 else ''} from Soundpad"
-                f" ({sum(1 for e in todo if e[2])} with hotkeys)?\n\n"
-                "Copies go into your clips folder; Soundpad's files and list aren't touched.\n\n"
-                "Afterwards close Soundpad (and take it out of startup), otherwise both apps play "
-                "the sounds on those hotkeys.")):
-            return
-        self.set_status(f"Importing {len(todo)} sounds from Soundpad...", "black")
-
-        def work():
-            done, failed, no_key = 0, [], 0
-            for src, title, combo in todo:
-                try:
-                    audio, rate = decode_audio_file(src)
-                    t = clean_title(title) or "Soundpad sound"
-                    path = unique_clip_path(self.st["save_dir"], t)
-                    write_wav16(path, audio, rate)
-                    used = {c.get("hotkey") for c in self.st["clips"]} | {self.st[k] for k, _ in self.BASE_KEYS}
-                    if combo and any(same_key(combo, u) for u in used if u):
-                        combo, no_key = None, no_key + 1
-                    self.st["clips"].append({"path": path, "title": os.path.splitext(os.path.basename(path))[0],
-                                             "hotkey": combo, "source": src})
-                    done += 1
-                except Exception as e:
-                    failed.append(f"{title}: {e}")
-            save_state(self.st)
-            self.ui_q.put(("hotkeys",))
-            self.ui_q.put(("refresh",))
-            self.set_status(f"Imported {done} sounds from Soundpad" + (f", {len(failed)} failed" if failed else ""),
-                            "orange" if failed else "green")
-            notes = []
-            if no_key:
-                notes.append(f"{no_key} kept no hotkey because that key is already used here.")
-            if failed:
-                notes.append("Couldn't import:\n" + "\n".join(failed[:8]))
-            if missing:
-                notes.append(f"{len(missing)} sounds were skipped: their files no longer exist.")
-            if notes:
-                self.ui_q.put(("info", "\n\n".join(notes)))
-        threading.Thread(target=work, daemon=True).start()
-
     def quit(self):
         self._closing = True
-        try:
-            self.player.close()
-            vm = self.vmic
-            if self.st.get("vmic_everywhere") and vm and not vm["has_mic"]:
-                # the cable only carries your voice while this app runs: give Windows your mic back
-                self.restore_windows_mic()
-        except Exception as e:
-            print("restore mic:", e)
         if self.tray:
             self.tray.close()
         try:
@@ -2505,6 +1980,9 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.17": "• Back to playing your sounds through Soundpad (the Steam app), like v1.13.\n"
+            "   The built-in player / virtual mic from v1.14-1.16 has been removed.\n"
+            "• Auto-tune, Crowd and all other effects and presets are still here",
     "1.13": "• New effect: Auto-tune - pick a note (C to B) and the voice is held on it,\n"
             "   or tick Key's scale to snap to that key's notes like a singer\n"
             "• New effect: Crowd - sounds like lots of people saying it. People = how many,\n"
@@ -2512,24 +1990,6 @@ CHANGELOG = {
             "• 10 new presets: Auto-tune (one note), Auto-tune robot, Auto-tune singer,\n"
             "   Auto-tune chipmunk, Crowd, Small group, Stadium crowd, Angry mob, Choir,\n"
             "   Chipmunk army",
-    "1.16": "• Settings now has two tabs: General, and Playback & virtual mic\n"
-            "• New \"Listen on\" choice: hear sounds on Windows' default speaker (follows it\n"
-            "   when you switch) or pick a specific speaker / headset\n"
-            "• Clicking the status at the top right opens the Playback tab",
-    "1.15": "• Built-in player now uses VB-Cable only (the Sonar route didn't carry your voice)\n"
-            "• If the app had switched your Windows mic to Sonar, it switches it back\n"
-            "• Each Windows mic role (normal + calls) is saved and put back separately\n"
-            "• New: Playback & virtual mic → \"Which apps miss my sounds?\" lists apps (like\n"
-            "   Discord) still reading your real mic directly, so you know what to set to Default",
-    "1.14": "• Soundpad isn't needed any more: the app plays your sounds itself, into a\n"
-            "   virtual mic (VB-Cable) and your headphones\n"
-            "• It can make the virtual mic your Windows mic, so Discord, games and every\n"
-            "   app on \"Default\" hear your sounds with no setup\n"
-            "• No virtual mic? More ▾ → Playback & virtual mic → one-click VB-Cable setup\n"
-            "• More ▾ → Import my Soundpad sounds: brings your whole Soundpad list over,\n"
-            "   hotkeys included\n"
-            "• Volume for what others hear / what you hear, and \"Test what others hear\"\n"
-            "• Without a virtual mic it still uses Soundpad, exactly like before",
 }
 
 
@@ -2589,12 +2049,6 @@ def apply_dark_theme(root):
     s.configure("Treeview.Heading", background=C["panel_hi"], foreground=C["muted"], relief="flat",
                 font=("Segoe UI", 9, "bold"))
     s.map("Treeview.Heading", background=[("active", C["border"])])
-    s.configure("TNotebook", background=C["bg"], bordercolor=C["border"], tabmargins=(0, 0, 0, 0))
-    s.configure("TNotebook.Tab", background=C["panel"], foreground=C["muted"], padding=(12, 5),
-                bordercolor=C["border"], lightcolor=C["panel"])
-    s.map("TNotebook.Tab", background=[("selected", C["accent"]), ("active", C["panel_hi"])],
-          foreground=[("selected", "#ffffff"), ("active", C["fg"])],
-          lightcolor=[("selected", C["accent"])])
     s.configure("TLabelframe", background=C["bg"], bordercolor=C["border"])
     s.configure("TLabelframe.Label", background=C["bg"], foreground=C["muted"])
     s.configure("TCheckbutton", background=C["bg"], indicatorbackground=C["panel"],
@@ -3389,7 +2843,7 @@ class EditorPlayer:
 
     def _run(self):
         ctypes.windll.ole32.CoInitializeEx(None, 0)
-        pa = new_pyaudio()
+        pa = pyaudio.PyAudio()
         stream = None
         try:
             dev = pa.get_default_output_device_info()
@@ -3431,7 +2885,7 @@ class EditorPlayer:
                     stream.stop_stream()
                     stream.close()
             finally:
-                end_pyaudio(pa)
+                pa.terminate()
 
 
 class ClipEditor:
@@ -4067,527 +3521,6 @@ def _vcall(obj, index, argtypes=(), *args, restype=ctypes.HRESULT):
 def _release(obj):
     if obj and (obj.value if isinstance(obj, c_void_p) else obj):
         _vcall(obj, 2, restype=c_ulong)
-
-
-# ======================================================================= built-in player
-# Plays clips itself (no Soundpad needed): to your headphones and into a virtual microphone
-# that Discord / games use (VB-Cable). The app passes your real mic into the cable as well, so the
-# cable carries your voice + your sounds.
-
-VIRTUAL_MICS = [
-    # (name, playback side contains, recording side contains, already carries your real mic)
-    ("VB-Cable", "cable input", "cable output", False),
-    ("VB-Cable A", "cable-a input", "cable-a output", False),
-    ("VB-Cable B", "cable-b input", "cable-b output", False),
-]
-VBCABLE_URL = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
-
-
-class _PROPERTYKEY(Structure):
-    _fields_ = [("fmtid", GUID), ("pid", c_ulong)]
-
-
-class _PROPVARIANT(Structure):
-    _fields_ = [("vt", c_ushort), ("r1", c_ushort), ("r2", c_ushort), ("r3", c_ushort),
-                ("p", c_void_p), ("p2", c_void_p)]
-
-
-def _in_com_thread(fn, timeout=10):
-    """Run fn on a short-lived thread with COM set up (safe from any thread, incl. Tk's)."""
-    box = {}
-
-    def run():
-        _ole32.CoInitializeEx(None, 0)
-        try:
-            box["v"] = fn()
-        except BaseException as e:
-            box["e"] = e
-        finally:
-            _ole32.CoUninitialize()
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-    t.join(timeout)
-    if "e" in box:
-        raise box["e"]
-    return box.get("v")
-
-
-def _co_create(clsid, iid):
-    obj = c_void_p()
-    _ole32.CoCreateInstance.argtypes = [POINTER(GUID), c_void_p, c_ulong, POINTER(GUID), POINTER(c_void_p)]
-    _ole32.CoCreateInstance.restype = ctypes.HRESULT
-    _ole32.CoCreateInstance(byref(_guid(clsid)), None, 0x17, byref(_guid(iid)), byref(obj))
-    return obj
-
-
-def _mm_enum():
-    return _co_create("{BCDE0395-E52F-467C-8E3D-C4579291692E}", "{A95664D2-9614-4F35-A746-DE8DB63617E6}")
-
-
-def _mm_id(dev):
-    p = c_void_p()
-    _vcall(dev, 5, (POINTER(c_void_p),), byref(p))
-    try:
-        return ctypes.wstring_at(p.value)
-    finally:
-        _ole32.CoTaskMemFree(p)
-
-
-def _mm_name(dev):
-    store = c_void_p()
-    _vcall(dev, 4, (c_ulong, POINTER(c_void_p)), 0, byref(store))
-    try:
-        pk = _PROPERTYKEY(_guid("{a45c254e-df1c-4efd-8020-67d146a850e0}"), 14)   # friendly name
-        pv = _PROPVARIANT()
-        _vcall(store, 5, (POINTER(_PROPERTYKEY), POINTER(_PROPVARIANT)), byref(pk), byref(pv))
-        name = ctypes.wstring_at(pv.p) if pv.vt == 31 and pv.p else ""
-        _ole32.PropVariantClear(byref(pv))
-        return name
-    finally:
-        _release(store)
-
-
-def audio_endpoints(flow):
-    """[(id, name)] of working playback (flow 0) or recording (flow 1) devices."""
-    def work():
-        enum, coll, out = _mm_enum(), c_void_p(), []
-        try:
-            _vcall(enum, 3, (c_int, c_ulong, POINTER(c_void_p)), flow, 1, byref(coll))
-            n = c_uint()
-            _vcall(coll, 3, (POINTER(c_uint),), byref(n))
-            for i in range(n.value):
-                dev = c_void_p()
-                _vcall(coll, 4, (c_uint, POINTER(c_void_p)), i, byref(dev))
-                try:
-                    out.append((_mm_id(dev), _mm_name(dev)))
-                finally:
-                    _release(dev)
-        finally:
-            _release(coll)
-            _release(enum)
-        return out
-    return _in_com_thread(work)
-
-
-def default_endpoint(flow, role=0):
-    """(id, name) of Windows' default playback / recording device (role 0 = normal, 2 = calls)."""
-    def work():
-        enum, dev = _mm_enum(), c_void_p()
-        try:
-            _vcall(enum, 4, (c_int, c_int, POINTER(c_void_p)), flow, role, byref(dev))
-            return _mm_id(dev), _mm_name(dev)
-        except OSError:
-            return None, ""
-        finally:
-            _release(dev)
-            _release(enum)
-    return _in_com_thread(work)
-
-
-def set_default_mic(dev_id, roles=(0, 1, 2)):
-    """Make a recording device Windows' default (normal + multimedia + calls) - same as
-    picking it in Sound settings. Uses the same (undocumented but stable) call as Windows."""
-    def work():
-        pc = _co_create("{870af99c-171d-4f9e-af0d-e63df40c2bc9}", "{f8679f50-850a-41cf-9c72-430f290290c8}")
-        try:
-            for role in roles:
-                _vcall(pc, 13, (c_wchar_p, c_int), dev_id, role)
-        finally:
-            _release(pc)
-    _in_com_thread(work)
-
-
-def find_virtual_mic():
-    """The first virtual mic this PC has, or None:
-    {"name", "play_name", "rec_id", "rec_name", "has_mic"}."""
-    plays = audio_endpoints(0)
-    recs = audio_endpoints(1)
-    for name, play_key, rec_key, has_mic in VIRTUAL_MICS:
-        play = next((n for _, n in plays if play_key in n.lower()), None)
-        rec = next(((i, n) for i, n in recs if rec_key in n.lower()), None)
-        if play and rec:
-            return {"name": name, "play_name": play, "rec_id": rec[0], "rec_name": rec[1], "has_mic": has_mic}
-    return None
-
-
-def _pa_device(pa_inst, name, output=True):
-    """PortAudio WASAPI device index for a Windows device name (None = not found)."""
-    wasapi = pa_inst.get_host_api_info_by_type(pyaudio.paWASAPI)["index"]
-    best = None
-    for i in range(pa_inst.get_device_count()):
-        d = pa_inst.get_device_info_by_index(i)
-        if d["hostApi"] != wasapi or d.get("isLoopbackDevice"):
-            continue
-        if (d["maxOutputChannels"] if output else d["maxInputChannels"]) <= 0:
-            continue
-        if d["name"] == name:
-            return d
-        if best is None and name and (name in d["name"] or d["name"] in name):
-            best = d
-    return best
-
-
-def _convert(audio, rate, to_rate, to_ch):
-    """int16/float (frames, ch) -> float32 (frames', to_ch) at to_rate."""
-    x = audio.astype(np.float32)
-    if x.shape[1] != to_ch:
-        x = np.repeat(x.mean(axis=1, keepdims=True), to_ch, axis=1) if to_ch <= 2 else \
-            np.concatenate([x, np.zeros((len(x), to_ch - x.shape[1]), np.float32)], axis=1)
-    if rate != to_rate and len(x) > 1:
-        n = max(1, int(round(len(x) * to_rate / rate)))
-        pos = np.linspace(0, len(x) - 1, n)
-        x = np.stack([np.interp(pos, np.arange(len(x)), x[:, c]) for c in range(to_ch)], axis=1).astype(np.float32)
-    return x
-
-
-class _Voice:
-    __slots__ = ("audio", "rate", "buf", "buf_fmt", "pos", "gain")
-
-    def __init__(self, audio, rate, gain):
-        self.audio, self.rate, self.gain = audio, rate, gain
-        self.buf, self.buf_fmt, self.pos = None, None, 0
-
-
-class Player:
-    """Mixes clips into up to two outputs ("me" = your headphones, "mic" = the virtual mic),
-    each on its own thread. A new clip replaces the one playing (like Soundpad)."""
-
-    BLOCK = 480
-
-    def __init__(self, on_error=lambda msg: None):
-        self.on_error = on_error
-        self.lock = threading.Lock()
-        self.voices = {"me": [], "mic": []}
-        self.mic_name = None             # virtual mic playback device (None = nobody else hears)
-        self.forward = None              # real mic to pass through into the virtual mic (cables only)
-        self.listen = None               # speakers/headphones for "me" (None = Windows' default)
-        self.vol = {"me": 1.0, "mic": 1.0}
-        self.alive = True
-        self.cache = {}
-        self.fwd_q = collections.deque()
-        self.fwd_frames = 0
-        self.wake = {k: threading.Event() for k in self.voices}
-        self.status = {"me": "", "mic": ""}
-        for k in self.voices:
-            threading.Thread(target=self._run, args=(k,), daemon=True).start()
-
-    # -------------------------------------------------- control (any thread)
-    def configure(self, mic_name, forward=None, vol_me=1.0, vol_mic=1.0, listen=None):
-        with self.lock:
-            self.mic_name, self.forward, self.listen = mic_name, forward, listen or None
-            self.vol = {"me": vol_me, "mic": vol_mic}
-        for e in self.wake.values():
-            e.set()
-
-    def load(self, path):
-        st = os.stat(path)
-        key = (os.path.normcase(os.path.abspath(path)), st.st_mtime, st.st_size)
-        hit = self.cache.get(key)
-        if hit is None:
-            hit = decode_audio_file(path)
-            if len(self.cache) > 40:
-                self.cache.clear()
-            self.cache[key] = hit
-        return hit
-
-    def play(self, path, to_me=True, to_mic=True, gain=1.0):
-        audio, rate = self.load(path)
-        with self.lock:
-            for k, on in (("me", to_me), ("mic", to_mic and bool(self.mic_name))):
-                self.voices[k] = [_Voice(audio, rate, gain)] if on else []
-        for e in self.wake.values():
-            e.set()
-
-    def play_audio(self, audio, rate, to_me=True, to_mic=False):
-        with self.lock:
-            for k, on in (("me", to_me), ("mic", to_mic and bool(self.mic_name))):
-                self.voices[k] = [_Voice(audio, rate, 1.0)] if on else []
-        for e in self.wake.values():
-            e.set()
-
-    def stop(self):
-        with self.lock:
-            for k in self.voices:
-                self.voices[k] = []
-
-    @property
-    def playing(self):
-        with self.lock:
-            return any(self.voices.values())
-
-    def close(self):
-        self.alive = False
-        for e in self.wake.values():
-            e.set()
-
-    # -------------------------------------------------- output threads
-    def _device_name(self, kind):
-        if kind == "mic":
-            return self.mic_name
-        if self.listen:
-            return self.listen
-        now = time.monotonic()                          # follows Windows' current speakers / headphones
-        if now - getattr(self, "_out_checked", 0) > 2:
-            self._out_checked = now
-            try:
-                self._out_name = default_endpoint(0)[1] or None
-            except Exception:
-                self._out_name = getattr(self, "_out_name", None)
-        return self._out_name
-
-    def _run(self, kind):
-        _ole32.CoInitializeEx(None, 0)
-        pa_inst = new_pyaudio()
-        stream = fmt = dev_name = None
-        fwd_stream = fwd_name = None
-        idle_since = None
-        while self.alive:
-            with self.lock:
-                busy = bool(self.voices[kind])
-                fwd_want = self.forward if kind == "mic" and self.mic_name else None
-            # ---- mic pass-through (virtual cables only): keep it running all the time
-            if fwd_want != fwd_name:
-                if fwd_stream:
-                    try:
-                        fwd_stream.stop_stream()
-                        fwd_stream.close()
-                    except Exception:
-                        pass
-                fwd_stream, fwd_name = None, fwd_want
-                self.fwd_q.clear()
-                self.fwd_frames = 0
-            if not busy and not fwd_want:
-                if stream and idle_since and time.monotonic() - idle_since > 3:
-                    # close when idle, so Windows doesn't see a silent stream "playing"
-                    # (that would fill the replay buffer with silence)
-                    try:
-                        stream.stop_stream()
-                        stream.close()
-                    except Exception:
-                        pass
-                    stream = fmt = dev_name = None
-                if idle_since is None:
-                    idle_since = time.monotonic()
-                self.wake[kind].wait(0.25)
-                self.wake[kind].clear()
-                continue
-            idle_since = None
-            try:
-                want = self._device_name(kind)
-                if stream is None or want != dev_name:
-                    if stream:
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
-                        stream = None
-                    d = _pa_device(pa_inst, want) if want else None
-                    if d is None:
-                        raise RuntimeError(f"can't find the sound device \"{want}\" (restart the app if you "
-                                           "just installed or plugged it in)")
-                    rate, ch = int(d["defaultSampleRate"]), max(1, min(2, d["maxOutputChannels"]))
-                    stream = pa_inst.open(format=pyaudio.paInt16, channels=ch, rate=rate, output=True,
-                                          output_device_index=d["index"], frames_per_buffer=self.BLOCK)
-                    fmt, dev_name = (rate, ch), want
-                    self.status[kind] = ""
-                if fwd_want and fwd_stream is None:
-                    fwd_stream = self._open_forward(pa_inst, fwd_want, fmt)
-                rate, ch = fmt
-                out = np.zeros((self.BLOCK, ch), np.float32)
-                with self.lock:
-                    keep = []
-                    for v in self.voices[kind]:
-                        if v.buf is None or v.buf_fmt != fmt:
-                            v.pos = int(v.pos * rate / v.buf_fmt[0]) if v.buf_fmt else 0
-                            v.buf, v.buf_fmt = _convert(v.audio, v.rate, rate, ch), fmt
-                        seg = v.buf[v.pos:v.pos + self.BLOCK]
-                        out[:len(seg)] += seg * v.gain
-                        v.pos += self.BLOCK
-                        if v.pos < len(v.buf):
-                            keep.append(v)
-                    self.voices[kind] = keep
-                    vol = self.vol[kind]
-                out *= vol
-                if fwd_stream is not None:
-                    out += self._take_forward(ch)
-                stream.write(np.clip(out, -32768, 32767).astype(np.int16).tobytes())
-            except Exception as e:
-                msg = f"Playback ({'your headphones' if kind == 'me' else 'virtual mic'}): {e}"
-                if self.status[kind] != msg:
-                    self.status[kind] = msg
-                    self.on_error(msg)
-                with self.lock:
-                    self.voices[kind] = []
-                try:
-                    if stream:
-                        stream.close()
-                except Exception:
-                    pass
-                stream = fmt = dev_name = None
-                fwd_stream = fwd_name = None
-                time.sleep(1.0)
-
-    def _open_forward(self, pa_inst, name, fmt):
-        d = _pa_device(pa_inst, name, output=False)
-        if d is None:
-            raise RuntimeError(f"can't find your microphone \"{name}\"")
-        in_rate, in_ch = int(d["defaultSampleRate"]), max(1, min(2, d["maxInputChannels"]))
-        out_rate = fmt[0]
-
-        def cb(data, n, t, status):
-            x = np.frombuffer(data, np.int16).reshape(-1, in_ch).astype(np.float32).mean(axis=1)
-            if in_rate != out_rate and len(x) > 1:
-                m = max(1, int(round(len(x) * out_rate / in_rate)))
-                x = np.interp(np.linspace(0, len(x) - 1, m), np.arange(len(x)), x).astype(np.float32)
-            self.fwd_q.append(x)
-            self.fwd_frames += len(x)
-            while self.fwd_frames > out_rate * 0.08 and self.fwd_q:     # never lag more than ~80 ms
-                self.fwd_frames -= len(self.fwd_q.popleft())
-            return (None, pyaudio.paContinue)
-        s = pa_inst.open(format=pyaudio.paInt16, channels=in_ch, rate=in_rate, input=True,
-                         input_device_index=d["index"], frames_per_buffer=self.BLOCK, stream_callback=cb)
-        s.start_stream()
-        return s
-
-    def _take_forward(self, ch):
-        need = self.BLOCK
-        if self.fwd_frames < need:
-            return np.zeros((need, ch), np.float32)
-        parts, got = [], 0
-        while got < need and self.fwd_q:
-            x = self.fwd_q.popleft()
-            take = x[:need - got]
-            parts.append(take)
-            got += len(take)
-            self.fwd_frames -= len(x)
-            if len(take) < len(x):
-                rest = x[len(take):]
-                self.fwd_q.appendleft(rest)
-                self.fwd_frames += len(rest)
-        y = np.concatenate(parts) if parts else np.zeros(0, np.float32)
-        if len(y) < need:
-            y = np.concatenate([y, np.zeros(need - len(y), np.float32)])
-        return np.repeat(y[:, None], ch, axis=1)
-
-
-def mic_sessions():
-    """[(mic name, pid, exe, active?)] - which programs have used / are using each recording device."""
-    def work():
-        enum, coll, out = _mm_enum(), c_void_p(), []
-        try:
-            _vcall(enum, 3, (c_int, c_ulong, POINTER(c_void_p)), 1, 1, byref(coll))
-            n = c_uint()
-            _vcall(coll, 3, (POINTER(c_uint),), byref(n))
-            for i in range(n.value):
-                dev = c_void_p()
-                _vcall(coll, 4, (c_uint, POINTER(c_void_p)), i, byref(dev))
-                mgr, se = c_void_p(), c_void_p()
-                try:
-                    name = _mm_name(dev)
-                    _vcall(dev, 3, (POINTER(GUID), c_ulong, c_void_p, POINTER(c_void_p)),
-                           byref(_guid("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}")), 0x17, None, byref(mgr))
-                    _vcall(mgr, 5, (POINTER(c_void_p),), byref(se))
-                    cnt = c_int()
-                    _vcall(se, 3, (POINTER(c_int),), byref(cnt))
-                    for j in range(cnt.value):
-                        ctl, c2 = c_void_p(), c_void_p()
-                        try:
-                            _vcall(se, 4, (c_int, POINTER(c_void_p)), j, byref(ctl))
-                            _vcall(ctl, 0, (POINTER(GUID), POINTER(c_void_p)),
-                                   byref(_guid("{bfb7ff88-7239-4fc9-8fa2-07c950be9c6d}")), byref(c2))
-                            st = c_int()
-                            _vcall(c2, 3, (POINTER(c_int),), byref(st))
-                            pid = c_ulong()
-                            _vcall(c2, 14, (POINTER(c_ulong),), byref(pid))
-                            if st.value != 2:                       # not "expired"
-                                out.append((name, pid.value, st.value == 1))
-                        except OSError:
-                            pass
-                        finally:
-                            _release(c2)
-                            _release(ctl)
-                except OSError:
-                    pass
-                finally:
-                    _release(se)
-                    _release(mgr)
-                    _release(dev)
-        finally:
-            _release(coll)
-            _release(enum)
-        return out
-    names = {pid: exe for pid, _, exe in list_processes()}
-    return [(dev, pid, names.get(pid, ""), active) for dev, pid, active in _in_com_thread(work)]
-
-
-def record_device(name, seconds):
-    """Record `seconds` from a recording device (used by "Test what others hear")."""
-    _ole32.CoInitializeEx(None, 0)
-    pa_inst = new_pyaudio()
-    try:
-        d = _pa_device(pa_inst, name, output=False)
-        if d is None:
-            raise RuntimeError(f"can't find \"{name}\"")
-        rate, ch = int(d["defaultSampleRate"]), max(1, min(2, d["maxInputChannels"]))
-        s = pa_inst.open(format=pyaudio.paInt16, channels=ch, rate=rate, input=True,
-                         input_device_index=d["index"], frames_per_buffer=1024)
-        chunks = [s.read(1024, exception_on_overflow=False) for _ in range(int(rate * seconds / 1024))]
-        s.close()
-        return np.frombuffer(b"".join(chunks), np.int16).reshape(-1, ch), rate
-    finally:
-        end_pyaudio(pa_inst)
-
-
-def authenticode_signer(path):
-    """(signature valid?, signer name) using Windows' own check."""
-    import subprocess
-    env = dict(os.environ, SPR_FILE=path)
-    ps = ("$s=Get-AuthenticodeSignature -LiteralPath $env:SPR_FILE;"
-          "Write-Output $s.Status;Write-Output $s.SignerCertificate.Subject")
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], env=env,
-                       capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=60)
-    lines = (r.stdout or "").strip().splitlines()
-    status = lines[0].strip() if lines else ""
-    subject = lines[1].strip() if len(lines) > 1 else ""
-    m = re.search(r"CN=([^,]+)", subject)
-    return status == "Valid", (m.group(1).strip('" ') if m else subject)
-
-
-def soundpad_sound_entries(xml):
-    """[(path, title, combo or None)] for every sound in Soundpad's list."""
-    out = []
-    for tag in re.findall(r"<Sound\s[^>]*>", xml or ""):
-        a = dict(re.findall(r'(\w+)="([^"]*)"', tag))
-        url = a.get("url", "")
-        url = (url.replace("&amp;", "&").replace("&quot;", '"').replace("&apos;", "'")
-               .replace("&lt;", "<").replace("&gt;", ">"))
-        title = (a.get("title") or os.path.splitext(os.path.basename(url))[0]).replace("&amp;", "&")
-        out.append((url, title, vk_to_combo(int(a.get("hotkeyKeyModifiers") or 0), int(a.get("hotkeyKey") or 0))))
-    return out
-
-
-def vk_to_combo(mods, vk):
-    """Soundpad's (modifier bits, virtual key) -> "ctrl+alt+x" for the keyboard library."""
-    if not vk:
-        return None
-    names = {v: k for k, v in _VK_NAMES.items() if k != "plus"}
-    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
-        key = chr(vk).lower()
-    elif 0x70 <= vk <= 0x87:
-        key = f"f{vk - 0x6F}"
-    elif 0x60 <= vk <= 0x69:
-        key = f"num {vk - 0x60}"
-    elif vk in names:
-        key = names[vk]
-    else:
-        ch = ctypes.windll.user32.MapVirtualKeyW(vk, 2) & 0xFFFF       # MAPVK_VK_TO_CHAR
-        if not ch:
-            return None
-        key = chr(ch).lower()
-        if key == "+":
-            key = "plus"
-    parts = [m for bit, m in ((2, "ctrl"), (1, "alt"), (4, "shift"), (8, "windows")) if mods & bit]
-    return "+".join(parts + [key])
 
 
 class AppNotRunning(Exception):
