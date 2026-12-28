@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.23.1"        # bump this before running make_update.py
+VERSION = "1.24"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -425,6 +425,7 @@ class App:
         except Exception:
             pass
         self.root = tk.Tk()
+        self.root.withdraw()                  # shown by show_ready once it's drawn
         self.root.title(f"{APP_NAME}  v{VERSION}")
         apply_dark_theme(self.root)
         try:  # icon embedded in this file, so updates can change it too
@@ -432,10 +433,11 @@ class App:
             self.root.iconphoto(True, *self._icons)
         except Exception:
             pass
-        self.root.geometry("940x520")
-        self.root.minsize(580, 300)
+        k = self.root.ui_scale
+        self.root.geometry(f"{min(int(940 * k), self.root.winfo_screenwidth())}x"
+                           f"{min(int(520 * k), self.root.winfo_screenheight() - 80)}")
+        self.root.minsize(int(640 * k), int(340 * k))
         self.build_ui()
-        dark_titlebar(self.root)
 
         # All WASAPI work happens on one thread that has COM initialised,
         # otherwise PortAudio fails with "-9999 Unanticipated host error".
@@ -481,7 +483,9 @@ class App:
         except Exception:
             pass
         if "--tray" in sys.argv:              # restarted itself while hidden in the tray: stay hidden
-            self.root.after(500, lambda: self.root.withdraw() if self.tray and self.tray.working else None)
+            self.root.after(500, lambda: None if self.tray and self.tray.working else show_ready(self.root))
+        else:
+            self.root.after(1, lambda: show_ready(self.root))
         if self.st.get("auto_update_check", True) and getattr(sys, "frozen", False):
             self.root.after(3000, lambda: self.check_online(silent=True))
 
@@ -635,16 +639,16 @@ class App:
         if url:
             tk.Label(b, text=f"⬆  Update v{ver} is available", bg=C["banner_bg"], fg=C["banner_fg"],
                      font=(UI_FONT, 10, "bold")).pack(side="left", padx=(8, 12))
-            self.install_btn = ttk.Button(b, text="Install now", style="Accent.TButton",
+            self.install_btn = ttk.Button(b, text="Install now", style="Banner.Accent.TButton",
                                           command=lambda: self.install_online(ver, url))
             self.install_btn.pack(side="left")
         else:
             tk.Label(b, text=f"⬆  v{ver} is available - this one needs a full download", bg=C["banner_bg"], fg=C["banner_fg"],
                      font=(UI_FONT, 10, "bold")).pack(side="left", padx=(8, 12))
-            ttk.Button(b, text="Download", command=lambda: webbrowser.open(page)).pack(side="left")
-        ttk.Button(b, text="What's new", command=lambda: webbrowser.open(page)).pack(side="left", padx=4)
-        ttk.Button(b, text="Later", command=b.pack_forget).pack(side="right", padx=8)
-        b.pack(fill="x", padx=8, pady=(0, 4), before=self.mid)
+            ttk.Button(b, text="Download", style="Banner.Accent.TButton", command=lambda: webbrowser.open(page)).pack(side="left")
+        ttk.Button(b, text="What's new", style="Banner.TButton", command=lambda: webbrowser.open(page)).pack(side="left", padx=4)
+        ttk.Button(b, text="Later", style="Banner.TButton", command=b.pack_forget).pack(side="right", padx=8)
+        b.pack(fill="x", padx=12, pady=(0, 8), before=self.mid)
 
     def install_online(self, ver, url):
         self.install_btn.config(state="disabled", text="Downloading...")
@@ -821,78 +825,99 @@ class App:
 
     # ---------------------------------------------------------------- ui
     def build_ui(self):
-        top = ttk.Frame(self.root, padding=8)
+        top = ttk.Frame(self.root, padding=(12, 10, 12, 8))
         top.pack(fill="x")
         self.status = tk.StringVar(value="Starting...")
         self.listen = tk.StringVar(value="")
         self.sp_status = tk.StringVar(value="Soundpad: checking...")
-        self.status_lbl = tk.Label(top, textvariable=self.status, font=(UI_HEAD, 13, "bold"),
+        ttk.Button(top, text="Help", command=self.show_help).pack(side="right")
+        more = ttk.Button(top, text="More ▾")
+        more.config(command=lambda: self.more_menu(more))
+        more.pack(side="right", padx=6)
+        ttk.Button(top, text="Settings", command=self.change_keys).pack(side="right")
+        self.status_lbl = tk.Label(top, textvariable=self.status, font=(UI_HEAD, 14, "bold"),
                                    bg=C["bg"], fg=C["fg"])
         self.status_lbl.pack(side="left")
-        ttk.Label(top, textvariable=self.sp_status, foreground=C["muted"]).pack(side="right")
 
-        self.banner = tk.Frame(self.root, bg=C["banner_bg"], pady=4)   # shown when an update exists
-        mid = ttk.Frame(self.root, padding=(8, 0))
-        mid.pack(fill="x")
-        self.mid = mid
-        self.listen_lbl = tk.Label(mid, textvariable=self.listen, fg=C["green"], bg=C["bg"])
+        self.banner = tk.Frame(self.root, bg=C["banner_bg"], pady=5)   # shown when an update exists
+        # what it's recording, and the keys for it
+        mid = self.mid = ttk.Frame(self.root, style="CardIn.TFrame")
+        mid.pack(fill="x", padx=12)
+        card = ttk.Frame(mid, style="Card.TFrame", padding=(14, 9))
+        card.pack(fill="x")
+        line = ttk.Frame(card, style="CardIn.TFrame")
+        line.pack(fill="x")
+        self.sp_lbl = ttk.Label(line, textvariable=self.sp_status, style="Card.TLabel", foreground=C["muted"])
+        self.sp_lbl.pack(side="right")
+        self.listen_lbl = tk.Label(line, textvariable=self.listen, fg=C["green"], bg=C["panel"])
         self.listen_lbl.pack(side="left")
         px = self.root.winfo_fpixels("1i") / 96             # display scaling
-        self.meter_w, self.meter_h = int(110 * px), int(8 * px)
-        self.meter = tk.Canvas(mid, width=self.meter_w, height=self.meter_h, bg=C["panel"],
+        self.meter_w, self.meter_h = int(130 * px), int(8 * px)
+        self.meter = tk.Canvas(line, width=self.meter_w, height=self.meter_h, bg=C["bg"],
                                highlightthickness=0, bd=0)
         self.meter.pack(side="left", padx=(10, 6))
         self.meter_bar = self.meter.create_rectangle(0, 0, 0, self.meter_h, fill=C["green"], width=0)
-        self.meter_txt = tk.Label(mid, fg=C["muted"], bg=C["bg"])
+        self.meter_txt = tk.Label(line, fg=C["muted"], bg=C["panel"])
         self.meter_txt.pack(side="left")
         self.meter_val, self.meter_heard = 0.0, time.monotonic()
-
-        keys = ttk.Frame(self.root, padding=(8, 6, 8, 0))
-        keys.pack(fill="x")
-        self.keys_lbl = ttk.Label(keys, foreground=C["muted"])
-        self.keys_lbl.pack(side="left")
-        ttk.Button(keys, text="Help", command=self.show_help).pack(side="right")
-        more = ttk.Button(keys, text="More ▾")
-        more.config(command=lambda: self.more_menu(more))
-        more.pack(side="right", padx=4)
-        ttk.Button(keys, text="Settings", command=self.change_keys).pack(side="right", padx=4)
+        self.keys_row = ttk.Frame(card, style="CardIn.TFrame")
+        self.keys_row.pack(fill="x", pady=(7, 0))
         self.update_keys_label()
 
-        find = ttk.Frame(self.root, padding=(8, 8, 8, 0))
+        find = ttk.Frame(self.root, padding=(12, 14, 12, 0))
         find.pack(fill="x")
-        ttk.Label(find, text="🔍").pack(side="left")
+        ttk.Button(find, text="Import audio...", command=self.import_dialog).pack(side="right")
+        ttk.Label(find, text="Your clips", font=(UI_HEAD, 12, "bold")).pack(side="left", padx=(0, 14))
+        ttk.Label(find, text="🔍", foreground=C["muted"]).pack(side="left")
         self.search = tk.StringVar()
-        self.search_entry = ttk.Entry(find, textvariable=self.search, width=34)
+        self.search_entry = ttk.Entry(find, textvariable=self.search, width=26)
         self.search_entry.pack(side="left", padx=(4, 6))
         self.search.trace_add("write", lambda *a: self.refresh_list(keep_selection=True))
         self.search_entry.bind("<Escape>", lambda e: self.search.set(""))
         self.count_lbl = ttk.Label(find, foreground=C["muted"])
         self.count_lbl.pack(side="left")
-        ttk.Button(find, text="Import audio...", command=self.import_dialog).pack(side="right")
-        ttk.Label(find, foreground=C["muted"], text="Drag audio files here, or").pack(side="right", padx=(0, 6))
+        self.drag_lbl = ttk.Label(find, foreground=C["muted"], text="Drag audio files here, or")
+        self.find_row = find
         self.tag_filter = tk.StringVar(value=self.ALL_CLIPS)          # shown once a clip has a tag
         self.tag_box = ttk.Combobox(find, textvariable=self.tag_filter, state="readonly", width=16)
         self.tag_box.bind("<<ComboboxSelected>>", lambda e: (self.refresh_list(), self.tag_box.selection_clear()))
         self.root.bind("<Control-f>", lambda e: (self.search_entry.focus_set(), "break")[1])
 
+        btns = ttk.Frame(self.root, padding=(12, 0, 12, 12))
+        btns.pack(side="bottom", fill="x")          # before the list, so a long list can't push it out
+        self.play_btn = ttk.Button(btns, text="▶ Play", style="Accent.TButton", command=self.play_selected)
+        self.play_btn.pack(side="left")
+        self.hk_btn = ttk.Button(btns, text="Set hotkey...", command=self.rebind_selected)
+        self.hk_btn.pack(side="left", padx=6)
+        ttk.Button(btns, text="Clear hotkey", command=self.clear_selected).pack(side="left")
+        self.del_btn = ttk.Button(btns, text="Delete", command=self.delete_selected)
+        self.del_btn.pack(side="left", padx=6)
+        self.sel_lbl = ttk.Label(btns, foreground=C["muted"],
+                                 text="Tip: Shift/Ctrl+click to select several, then Delete")
+        self.sel_lbl.pack(side="left", padx=8)
+        ttk.Button(btns, text="Open folder",
+                   command=lambda: os.startfile(self.st["save_dir"])).pack(side="right")
+
         cols = ("fav", "title", "length", "date", "vol", "hotkey", "tags")
         list_fr = ttk.Frame(self.root)
-        list_fr.pack(fill="both", expand=True, padx=8, pady=8)
+        list_fr.pack(fill="both", expand=True, padx=12, pady=8)
         self.tree = ttk.Treeview(list_fr, columns=cols, show="headings", height=10, selectmode="extended")
         for col in cols:
-            self.tree.heading(col, command=lambda c=col: self.sort_by(c))
+            self.tree.heading(col, command=lambda c=col: self.sort_by(c),
+                              anchor="w" if col in ("title", "hotkey", "tags") else "center")
         self.tree.column("fav", width=44, minwidth=44, stretch=False, anchor="center")
         # sized from the font so it fits at any display scaling. (Plain Tk call on purpose:
         # tkinter.font isn't inside older exes, and updates run in those - see check_old_exe.py)
         list_font = ttk.Style().lookup("Treeview", "font") or "TkDefaultFont"
         fit = lambda text: int(self.root.tk.call("font", "measure", list_font, text)) + 24
-        self.tree.column("title", width=fit("x" * 34))
+        self.tree.column("title", width=fit("x" * 22), minwidth=fit("x" * 10))
         self.tree.column("length", width=fit("⚠ 10.0 s"), minwidth=fit("10.0 s"), stretch=False, anchor="center")
         self.tree.column("date", width=fit("Yesterday 00:00"), minwidth=fit("00 Mmm 00:00"), stretch=False,
                          anchor="center")
         self.tree.column("vol", width=fit("Volume ▼"), minwidth=fit("100%"), stretch=False, anchor="center")
-        self.tree.column("hotkey", width=fit("ctrl+alt+0  ⚠ Soundpad"), anchor="center")
-        self.tree.column("tags", width=fit("x" * 14), anchor="w")
+        self.tree.column("hotkey", width=fit("Ctrl+Alt+Num 0"), stretch=False, anchor="w")
+        self.tree.column("tags", width=fit("x" * 14), stretch=False, anchor="w")
+        self.fit = fit
         self.col_widths = {c: self.tree.column(c, "width") for c in cols}
         self.tree.tag_configure("fav", foreground=C["fav"])
         self.update_headings()
@@ -911,6 +936,7 @@ class App:
         self.empty_lbl = tk.Label(self.tree, bg=C["panel"], fg=C["muted"], justify="center", font=(UI_FONT, 11),
                                   text="No clips yet\n\nPress a record key while something is playing,\n"
                                        "or drag audio files (or a folder) here")
+        self.tree.bind("<Configure>", lambda e: self.layout_columns(e.width))
         self.tree.bind("<Double-1>", self.on_double_click)
         self.tree.bind("<Delete>", lambda e: self.delete_selected())
         self.tree.bind("<F2>", lambda e: self.rename_selected())
@@ -943,27 +969,12 @@ class App:
             self.menu.tk_popup(e.x_root, e.y_root)
         self.tree.bind("<Button-3>", popup)
 
-        btns = ttk.Frame(self.root, padding=(8, 0, 8, 8))
-        btns.pack(fill="x")
-        self.play_btn = ttk.Button(btns, text="Play", command=self.play_selected)
-        self.play_btn.pack(side="left")
-        self.hk_btn = ttk.Button(btns, text="Set hotkey...", command=self.rebind_selected)
-        self.hk_btn.pack(side="left", padx=4)
-        ttk.Button(btns, text="Clear hotkey", command=self.clear_selected).pack(side="left")
-        self.del_btn = ttk.Button(btns, text="Delete", command=self.delete_selected)
-        self.del_btn.pack(side="left", padx=4)
-        self.sel_lbl = ttk.Label(btns, foreground=C["muted"],
-                                 text="Tip: Shift/Ctrl+click to select several, then Delete")
-        self.sel_lbl.pack(side="left", padx=8)
-        ttk.Button(btns, text="Open folder",
-                   command=lambda: os.startfile(self.st["save_dir"])).pack(side="right")
-
     def on_double_click(self, e):
         """Only a double-click on a clip's name or hotkey plays it (not headers, empty space or ★)."""
         row = self.tree.identify_row(e.y)
         if self.tree.identify_region(e.x, e.y) == "cell" and row and self.tree.identify_column(e.x) != "#1":
             self.tree.selection_set(row)
-            if self.tree.identify_column(e.x) == "#5":
+            if self.tree.column(self.tree.identify_column(e.x), "id") == "vol":
                 self.volume_dialog()
             else:
                 self.play_selected()
@@ -1122,12 +1133,27 @@ class App:
                 self.tag_box.pack(side="left", padx=(0, 6), before=self.count_lbl)
             else:
                 self.tag_box.pack_forget()
-        want = [c for c in self.tree["columns"] if tags or c != "tags"]
-        if list(self.tree["displaycolumns"]) != want:
+        self.layout_columns()
+
+    def layout_columns(self, room=None):
+        """Every column fits: clip names get the room that's left, and in a small window the least
+        important columns go first."""
+        room = (room or self.tree.winfo_width()) - 4
+        want = [c for c in self.tree["columns"] if c != "tags" or self.all_tags()]
+        if room > 100:                               # (not on screen yet: show them all)
+            for c in ("date", "length", "tags", "vol"):
+                if sum(self.col_widths[x] for x in want) > room and c in want:
+                    want.remove(c)
+        if [str(c) for c in self.tree["displaycolumns"]] != want:
             self.tree["displaycolumns"] = want
-            spare = self.tree.winfo_width() - 4 - sum(self.col_widths[c] for c in want)
-            for c in want:                          # share the width out again, so every column fits
-                self.tree.column(c, width=self.col_widths[c] + (max(spare, 0) // 2 if c in ("title", "hotkey") else 0))
+        spare = max(0, room - sum(self.col_widths[c] for c in want))
+        for c in want:
+            self.tree.column(c, width=self.col_widths[c] + (spare if c == "title" else 0))
+        others = sum(w.winfo_reqwidth() + 24 for w in self.find_row.pack_slaves() if w is not self.drag_lbl)
+        if room > others + self.drag_lbl.winfo_reqwidth():
+            self.drag_lbl.pack(side="right", padx=(0, 6))
+        else:
+            self.drag_lbl.pack_forget()
 
     def fill_tag_menu(self):
         m = self.tag_menu
@@ -1308,11 +1334,19 @@ class App:
 
     def update_keys_label(self):
         s = self.st
-        rec = (f"Record start/stop: {keyname(s['rec_start_key'])}" if s["rec_start_key"] and s["rec_start_key"] == s["rec_stop_key"]
-               else f"Record: {keyname(s['rec_start_key'])} / Stop: {keyname(s['rec_stop_key'])}")
-        self.keys_lbl.config(text=f"Last {s['clip_a_seconds']}s: {keyname(s['clip_a_key'])}   "
-                                  f"Last {s['clip_b_seconds']}s: {keyname(s['clip_b_key'])}   "
-                                  f"{rec}   Stop playback: {keyname(s['stop_all_key'])}")
+        rows = [(s["clip_a_key"], f"Last {s['clip_a_seconds']} s"), (s["clip_b_key"], f"Last {s['clip_b_seconds']} s")]
+        if s["rec_start_key"] and s["rec_start_key"] == s["rec_stop_key"]:
+            rows.append((s["rec_start_key"], "Record / stop"))
+        else:
+            rows += [(s["rec_start_key"], "Record"), (s["rec_stop_key"], "Stop")]
+        rows.append((s["stop_all_key"], "Stop playback"))
+        for w in self.keys_row.winfo_children():
+            w.destroy()
+        for key, does in rows:
+            if key:
+                ttk.Label(self.keys_row, text=keyname(key), style="Key.TLabel").pack(side="left", padx=(0, 6))
+                ttk.Label(self.keys_row, text=does, style="Card.TLabel", foreground=C["muted"]).pack(
+                    side="left", padx=(0, 18))
         self.status.set("Ready")
 
     def refresh_list(self, keep_selection=False):
@@ -1345,16 +1379,21 @@ class App:
             order.sort(key=lambda i: key(self.st["clips"][i]), reverse=self.st.get("sort_desc", False))
             if no_hotkey_last:   # clips without a hotkey always at the bottom
                 order.sort(key=lambda i: not self.st["clips"][i].get("hotkey"))
+        longest = "Ctrl+Alt+Num 0"
         for i in order:
             c = self.st["clips"][i]
             secs, added = self.clip_info(c)
             length = "?" if secs < 0 else (f"⚠ {secs:.1f} s" if secs < 1.0 else fmt_secs(secs))
-            hk = c.get("hotkey") or "-"
+            hk = keyname(c["hotkey"]) if c.get("hotkey") else "-"
             if c.get("hotkey") and self.sp_clash(c["hotkey"]):
                 hk += "  ⚠ Soundpad"
+            longest = max(longest, hk, key=len)
             self.tree.insert("", "end", iid=str(i), tags=("fav",) if c.get("fav") else (),
                              values=("★" if c.get("fav") else "☆", c["title"], length, fmt_added(added),
                                      f"{c.get('vol', 100)}%", hk, ", ".join(c.get("tags") or [])))
+        if self.fit(longest) != self.col_widths["hotkey"]:
+            self.col_widths["hotkey"] = self.fit(longest)
+            self.layout_columns()
         if self.st["clips"]:
             self.empty_lbl.place_forget()
         else:
@@ -1394,6 +1433,7 @@ class App:
                     self.register_hotkeys()
                 elif kind == "sp":
                     self.sp_status.set(msg[1])
+                    self.sp_lbl.config(foreground=C["green"] if "✓" in msg[1] else C["orange"])
                 elif kind == "error":
                     messagebox.showerror("Soundpad Recorder", msg[1])
                 elif kind == "info":
@@ -1838,7 +1878,7 @@ class App:
         win.resizable(False, False)
         win.transient(self.root)
         nb = ttk.Notebook(win)
-        nb.grid(row=0, column=0, padx=10, pady=(10, 0), sticky="nswe")
+        nb.grid(row=0, column=0, padx=0, pady=(6, 0), sticky="nswe")
         tab_keys, tab_rec, tab_app = (ttk.Frame(nb, padding=(0, 6)) for _ in range(3))
         for tab, title in ((tab_keys, "Hotkeys"), (tab_rec, "Recording"), (tab_app, "App")):
             nb.add(tab, text=title)
@@ -1849,9 +1889,7 @@ class App:
         toggle = tk.BooleanVar(value=bool(pending["rec_start_key"]) and
                                pending["rec_start_key"] == pending["rec_stop_key"])
 
-        keys_box = ttk.LabelFrame(tab_keys, text="Record keys  (click a button, then press the keys you want)",
-                                  padding=8)
-        keys_box.grid(row=0, column=0, padx=10, pady=4, sticky="we")
+        keys_box = section(tab_keys, 0, "Record keys", "Click a button, then press the keys you want")
 
         def refresh_buttons():
             if toggle.get():
@@ -1919,8 +1957,7 @@ class App:
             row=len(self.BASE_KEYS), column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         # ---- keys for new clips
-        pool_box = ttk.LabelFrame(tab_keys, text="Keys for new clips  (handed out in this order)", padding=8)
-        pool_box.grid(row=1, column=0, padx=10, pady=4, sticky="we")
+        pool_box = section(tab_keys, 1, "Keys for new clips", "Each new clip gets the next free key")
         mode = tk.StringVar(value=self.st["pool_mode"])
         hold = hold_boxes(self.st)
         labels = {k: v[0] for k, v in KEY_SETS.items()}
@@ -1987,8 +2024,33 @@ class App:
         ttk.Button(own, text="Start over", width=20,
                    command=lambda: (block.clear(), show_pool())).grid(row=2, column=2, padx=(8, 0))
 
-        pool_lbl = ttk.Label(pool_box, justify="left", wraplength=560)
-        pool_lbl.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        preview = ttk.Frame(pool_box)
+        preview.grid(row=2, column=0, columnspan=2, sticky="we", pady=(10, 2))
+        pool_box.columnconfigure(1, weight=1)
+        pool_lbl = ttk.Label(preview, foreground=C["muted"])
+        pool_lbl.pack(side="right")
+        next_keys = ttk.Frame(preview)
+        next_keys.pack(side="left")
+
+        def show_next(free):
+            for w in next_keys.winfo_children():
+                w.destroy()
+
+            def put(text, style="Card.TLabel", gap=8):
+                ttk.Label(next_keys, text=text, style=style).pack(side="left", padx=(0, gap))
+            if not free:
+                put("No free key: new clips get no hotkey")
+                return
+            put("Next clip gets")
+            put(keyname(free[0]), "KeyNext.TLabel", 10)
+            room = 40 - len(keyname(free[0]))
+            for n, k in enumerate(free[1:4]):
+                room -= len(keyname(k))
+                if room < 0:
+                    break
+                if n == 0:
+                    put("then")
+                put(keyname(k), "KeyThen.TLabel", 5)
         warn_lbl = tk.Label(pool_box, justify="left", wraplength=560, fg=C["orange"], bg=C["bg"], anchor="w")
         warn_lbl.grid(row=3, column=0, columnspan=2, sticky="w")
         ttk.Checkbutton(pool_box, text="Also move the clips I already have onto these keys", variable=move).grid(
@@ -2027,9 +2089,9 @@ class App:
                 lst.see("end")
             keys = pool_now()
             free = list(self.free_hotkeys(keys, base=[v or None for v in pending.values()]))
+            show_next(free)
             if keys:
-                pool_lbl.config(text=f"{len(keys)} key{'s' if len(keys) != 1 else ''}, {len(keys) - len(free)} in use.  "
-                                + (f"Next clip gets {keyname(free[0])}" if free else "None free: new clips get no hotkey"))
+                pool_lbl.config(text=f"{len(keys)} key{'s' if len(keys) != 1 else ''}, {len(keys) - len(free)} in use")
                 warn_lbl.config(text=(mode.get() == "rule" and hold_warning()) or key_list_warning(keys))
             else:
                 pool_lbl.config(text="No keys yet" if mode.get() == "block" else "No keys")
@@ -2050,22 +2112,21 @@ class App:
             if rec["stop"]:
                 rec["stop"]()
                 rec["stop"] = None
-                rec_btn.config(text="Record my keys", style="TButton")
+                rec_btn.config(text="Record my keys", style="Card.TButton")
 
         def toggle_recording():
             if rec["stop"]:
                 stop_recording()
             elif not busy["key"]:
                 mode.set("block")
-                rec_btn.config(text="Done (or press Esc)", style="Accent.TButton")
+                rec_btn.config(text="Done (or press Esc)", style="Card.Accent.TButton")
                 rec["stop"] = self.record_keys(add_key)
                 lst.focus_set()                      # so Space / Enter are recorded, not clicking buttons
                 show_pool()
         for seq in ("<Key>", "<Alt-Key>"):           # keys pressed for recording do nothing else here
             lst.bind(seq, lambda e: "break" if rec["stop"] else None)
 
-        len_box = ttk.LabelFrame(tab_rec, text="Clip lengths (seconds)", padding=8)
-        len_box.grid(row=0, column=0, padx=10, pady=4, sticky="we")
+        len_box = section(tab_rec, 0, "Clip lengths", "In seconds")
         secs = {}
         for c, (k, label) in enumerate([("clip_a_seconds", "Clip A"), ("clip_b_seconds", "Clip B")]):
             ttk.Label(len_box, text=label).grid(row=0, column=c * 2, padx=(0 if c == 0 else 16, 4))
@@ -2073,8 +2134,7 @@ class App:
             ttk.Spinbox(len_box, from_=1, to=120, width=5, textvariable=v).grid(row=0, column=c * 2 + 1)
             secs[k] = v
 
-        src_box = ttk.LabelFrame(tab_rec, text="What to record", padding=8)
-        src_box.grid(row=1, column=0, padx=10, pady=4, sticky="we")
+        src_box = section(tab_rec, 1, "What to record")
         src = tk.StringVar(value=self.st.get("rec_source", "all"))
         app_var = tk.StringVar(value=self.st.get("rec_app", ""))
         ttk.Radiobutton(src_box, text="Everything you hear (default)", value="all",
@@ -2121,8 +2181,7 @@ class App:
                   ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         folder = tk.StringVar(value=self.st["save_dir"])
-        fr = ttk.LabelFrame(tab_rec, text="New clips", padding=8)
-        fr.grid(row=2, column=0, padx=10, pady=4, sticky="we")
+        fr = section(tab_rec, 2, "New clips")
         ttk.Label(fr, text="Save in:").grid(row=0, column=0, sticky="w")
         ttk.Label(fr, textvariable=folder, width=48).grid(row=0, column=1, sticky="w", padx=6)
 
@@ -2235,19 +2294,21 @@ class App:
                 ("Start and close", (("Start with Windows (hidden in the tray, hotkeys ready)", boot),
                                      ("Closing the window keeps the app running in the tray (hotkeys keep working)", to_tray))),
                 ("Updates", (("Check GitHub for updates when the app starts", auto_upd),)))):
-            box = ttk.LabelFrame(tab_app, text=title, padding=8)
-            box.grid(row=r, column=0, padx=10, pady=4, sticky="we")
+            box = section(tab_app, r, title)
             for text, var in rows:
                 cb = ttk.Checkbutton(box, text=text, variable=var)
                 cb.pack(anchor="w", pady=1)
                 if var is boot and not getattr(sys, "frozen", False):
                     cb.state(["disabled"])
+            on_card(box)
 
-        bottom = ttk.Frame(win, padding=(10, 6, 10, 10))
+        for card in (keys_box, pool_box, len_box, src_box, fr):
+            on_card(card)
+        bottom = ttk.Frame(win, padding=(12, 10, 12, 12))
         bottom.grid(row=1, column=0, sticky="we")
         ttk.Button(bottom, text="Reset this tab", command=reset).pack(side="left")
         ttk.Button(bottom, text="Cancel", command=close).pack(side="right")
-        ttk.Button(bottom, text="Save", command=save).pack(side="right", padx=6)
+        ttk.Button(bottom, text="Save", style="Accent.TButton", command=save).pack(side="right", padx=6)
         win.protocol("WM_DELETE_WINDOW", close)
         refresh_buttons()
         show_pool()
@@ -2788,7 +2849,8 @@ def soundpad_hotkeys(soundlist_xml):
 
 
 def keyname(k):
-    return k.upper() if k else "OFF"
+    """'ctrl+alt+num 1' -> 'Ctrl+Alt+Num 1'."""
+    return "+".join(p.title() for p in k.split("+")) if k else "Not set"
 
 
 # Shown once after updating, one popup per version the user skipped (oldest first).
@@ -2854,6 +2916,9 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.24": "• New look for the main window: clearer status, more room for clip names\n"
+            "• Settings: cleaner tabs, and the next hotkeys are shown as keys\n"
+            "• The update bar isn't yellow any more: yellow is only for favorites",
     "1.23.1": "• Fixed: the clip editor opened with white boxes that filled in slowly.\n"
               "   Windows now appear all at once, fully drawn",
     "1.23": "• New look for the clip editor: a bigger waveform, and effects sorted into\n"
@@ -2927,8 +2992,8 @@ C = {
     "orange": "#fb923c",    # warnings
     "fav": "#fcd34d",       # favorites
     "red": "#f87171",
-    "banner_bg": "#3a2f12",
-    "banner_fg": "#fcd34d",
+    "banner_bg": "#2d3139",   # the update bar
+    "banner_fg": "#e6e8ec",
 }
 STATUS_COLORS = {"black": C["fg"], "green": C["green"], "orange": C["orange"], "red": C["red"]}
 
@@ -3000,6 +3065,31 @@ def rounded_style(root, s, k):
     s.element_create("Round.card", "image", box("card", C["panel"], C["border"], 160, 8), border=px(10),
                      padding=0, sticky="nswe", width=px(24), height=px(24))
     s.layout("Card.TFrame", [("Round.card", {"sticky": "nswe"})])
+    # hotkeys drawn as keys
+    for style, fill, line in (("Key", C["panel_hi"], C["track"]), ("KeyNext", C["sel"], C["accent"]),
+                              ("KeyThen", C["panel_hi"], C["border"])):
+        el = f"Round.{style}"
+        s.element_create(el, "image", box(style, fill, line, r=5), border=px(6), padding=0, sticky="nswe",
+                         width=px(18), height=px(18))
+        s.layout(style + ".TLabel", [(el, {"sticky": "nswe", "children": [
+            ("Label.padding", {"sticky": "nswe", "children": [("Label.label", {"sticky": ""})]})]})])
+    # tabs: plain text, with a red line under the open one
+    for name, bg, mark in (("tab", C["bg"], C["bg"]), ("tabhover", C["panel"], C["panel"]), ("tabon", C["bg"], C["accent"])):
+        im = art[name] = tk.PhotoImage(master=root, width=px(96), height=px(40))
+        im.put(bg, to=(0, 0, px(96), px(40)))
+        im.put(mark, to=(0, px(40) - px(3), px(96), px(40)))
+    s.element_create("Line.tab", "image", art["tab"], ("selected", art["tabon"]), ("active", art["tabhover"]),
+                     border=(1, 1, 1, px(4)), padding=0, sticky="nswe", width=px(20), height=px(20))
+    s.layout("TNotebook.Tab", [("Line.tab", {"sticky": "nswe", "children": [
+        ("Notebook.padding", {"sticky": "nswe", "children": [("Notebook.label", {"sticky": ""})]})]})])
+    s.configure("TNotebook", background=C["bg"], bordercolor=C["bg"], lightcolor=C["bg"], darkcolor=C["bg"],
+                borderwidth=0, tabmargins=(6, 0, 0, 0))
+    s.configure("TNotebook.Tab", background=C["bg"], foreground=C["muted"], padding=(16, 7), font=(UI_FONT, 10, "bold"))
+    s.map("TNotebook.Tab", background=[], padding=[], expand=[], lightcolor=[], bordercolor=[],
+          foreground=[("selected", C["fg"]), ("active", C["fg"])])
+    # slim scrollbar without arrows
+    s.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+        ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
     for kind, r, mark in (("check", 4, "tick"), ("radio", 8, "dot")):
         el = f"Round.{kind}"
         s.element_create(el, "image", box(kind, C["panel"], C["muted"], 16, r),
@@ -3093,31 +3183,28 @@ def apply_dark_theme(root):
     s.configure("TButton", padding=(10, 5))                                     # (shapes: rounded_style)
     s.map("TButton", background=[], foreground=[("disabled", C["muted"])])
     s.configure("Card.TButton", background=C["panel"])
+    s.configure("Card.Accent.TButton", background=C["panel"])
+    s.configure("Banner.TButton", background=C["banner_bg"])
+    s.configure("Banner.Accent.TButton", background=C["banner_bg"])
     s.configure("Accent.TButton", foreground="#ffffff", font=(UI_FONT, 9, "bold"))
     try:      # row height from the real font size, so rows don't overlap on scaled (125-200%) displays
         line = int(root.tk.call("font", "metrics", f"{{{UI_FONT}}} 9", "-linespace"))
     except Exception:
         line = 16
     s.configure("Treeview", background=C["panel"], fieldbackground=C["panel"], foreground=C["fg"],
-                rowheight=max(24, int(line * 1.55)), borderwidth=0)
+                font=(UI_FONT, 10), rowheight=max(28, int(line * 1.75)), borderwidth=0)
     s.map("Treeview", background=[("selected", C["sel"])], foreground=[("selected", "#ffffff")])
     s.configure("Treeview.Heading", background=C["panel_hi"], foreground=C["muted"], relief="flat",
                 font=(UI_FONT, 9, "bold"))
     s.map("Treeview.Heading", background=[("active", C["border"])])
-    s.configure("TNotebook", background=C["bg"], bordercolor=C["border"], tabmargins=0)
-    s.configure("TNotebook.Tab", background=C["panel"], foreground=C["muted"], padding=(16, 5),
-                bordercolor=C["border"], lightcolor=C["panel"])
-    s.map("TNotebook.Tab", background=[("selected", C["accent"]), ("active", C["panel_hi"])],
-          foreground=[("selected", "#ffffff"), ("active", C["fg"])], lightcolor=[("selected", C["accent"])])
-    s.configure("TLabelframe", background=C["bg"], bordercolor=C["border"])
-    s.configure("TLabelframe.Label", background=C["bg"], foreground=C["muted"])
     s.configure("TCheckbutton", background=C["bg"], indicatorbackground=C["panel"],
                 indicatorforeground=C["accent"])
     s.map("TCheckbutton", background=[("active", C["bg"])])
     s.configure("TSpinbox", fieldbackground=C["panel"], arrowcolor=C["fg"], background=C["panel"])
-    s.configure("Vertical.TScrollbar", background=C["border"], arrowcolor=C["muted"], gripcount=0)
-    s.map("Vertical.TScrollbar", background=[("disabled", C["panel"]), ("active", C["track"])],
-          arrowcolor=[("disabled", C["border"])])
+    s.configure("Vertical.TScrollbar", background=C["track"], gripcount=0, arrowsize=11, borderwidth=0,
+                bordercolor=C["panel"], lightcolor=C["track"], darkcolor=C["track"])
+    s.map("Vertical.TScrollbar", background=[("disabled", C["panel"]), ("active", C["muted"])],
+          lightcolor=[("disabled", C["panel"])], darkcolor=[("disabled", C["panel"])])
     s.configure("TRadiobutton", background=C["bg"], indicatorbackground=C["panel"],
                 indicatorforeground=C["accent"])
     s.map("TRadiobutton", background=[("active", C["bg"])])
@@ -3126,9 +3213,15 @@ def apply_dark_theme(root):
                 arrowcolor=C["fg"])
     s.map("TCombobox", fieldbackground=[("readonly", C["panel"])], foreground=[("readonly", C["fg"])])
     rounded_style(root, s, root.ui_scale)
-    for w in ("TLabel", "TCheckbutton"):                 # the same things on a card
+    s.configure("CardIn.TFrame", background=C["panel"])
+    for w in ("TLabel", "TCheckbutton", "TRadiobutton"):               # the same things on a card
         s.configure("Card." + w, background=C["panel"])
-    s.map("Card.TCheckbutton", background=[("active", C["panel"])])
+        s.map("Card." + w, background=[("active", C["panel"])])
+    s.configure("Card.TCombobox", fieldbackground=C["bg"], background=C["panel_hi"])
+    s.map("Card.TCombobox", fieldbackground=[("readonly", C["bg"])], foreground=[("readonly", C["fg"])])
+    s.configure("Key.TLabel", background=C["panel"], font=(UI_FONT, 9, "bold"), padding=(7, 2))
+    s.configure("KeyNext.TLabel", background=C["panel"], font=(UI_FONT, 11, "bold"), padding=(10, 4))
+    s.configure("KeyThen.TLabel", background=C["panel"], font=(UI_FONT, 9), foreground=C["muted"], padding=(8, 3))
     s.configure("Card.TSpinbox", fieldbackground=C["bg"], background=C["panel_hi"])
     root.option_add("*TCombobox*Listbox.background", C["panel"])
     root.option_add("*TCombobox*Listbox.foreground", C["fg"])
@@ -3155,6 +3248,32 @@ def dark_titlebar(win):
                 break
     except Exception:
         pass
+
+
+def section(parent, row, title, hint=""):
+    """A titled card. Fill it with plain widgets, then on_card(it) gives them the card's colours."""
+    head = ttk.Frame(parent)
+    head.grid(row=2 * row, column=0, sticky="we", padx=14, pady=(8, 3))
+    ttk.Label(head, text=title, font=(UI_FONT, 10, "bold")).pack(side="left")
+    ttk.Label(head, text=hint, foreground=C["muted"]).pack(side="left", padx=(10, 0))
+    card = ttk.Frame(parent, style="Card.TFrame", padding=(14, 9))
+    card.grid(row=2 * row + 1, column=0, sticky="we", padx=12)
+    return card
+
+
+def on_card(card):
+    for w in card.winfo_children():
+        kind = w.winfo_class()
+        if kind == "Label":
+            w.config(bg=C["panel"])
+        elif kind == "Listbox":
+            w.config(bg=C["bg"])
+        elif kind == "TFrame" and not str(w.cget("style")):
+            w.config(style="CardIn.TFrame")
+        elif kind in ("TLabel", "TCheckbutton", "TRadiobutton", "TButton", "TSpinbox", "TCombobox") \
+                and not str(w.cget("style")):
+            w.config(style="Card." + kind)
+        on_card(w)
 
 
 def show_ready(win):
@@ -3296,7 +3415,7 @@ def main():
 def start_failed_fallback():
     """An installed update crashed while starting (e.g. it needs something the .exe doesn't have).
     Switch back to the version built into the .exe and restart, so the app is never stuck -
-    its yellow bar then offers the next update. Returns False if this isn't an installed update."""
+    its update bar then offers the next update. Returns False if this isn't an installed update."""
     import traceback
     here = os.path.normcase(os.path.abspath(globals().get("__file__", "")))
     if not getattr(sys, "frozen", False) or not here.startswith(os.path.normcase(os.path.abspath(UPDATE_DIR))):
@@ -3318,7 +3437,7 @@ def start_failed_fallback():
         r.withdraw()
         messagebox.showwarning(APP_NAME, f"Update v{VERSION} couldn't start on this copy of the app, so "
                                "Soundpad Recorder is going back to the version built into it.\n\n"
-                               "Your clips and settings are fine. The yellow bar will offer a fixed "
+                               "Your clips and settings are fine. The update bar will offer a fixed "
                                "update as soon as there is one.")
         r.destroy()
     except Exception:

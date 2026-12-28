@@ -87,7 +87,7 @@ Tip: right-click the running app's taskbar icon → **Pin to taskbar** for one-c
 
 ## Updating
 
-**Automatic (v1.4 and later):** when the app starts it checks this page for a newer release. If there is one, a yellow bar appears — click **Install now** and the app downloads the update (≈10 KB) and restarts. You can also use **Update ▾ → Check for updates online**, or turn the startup check off in **Settings**.
+**Automatic (v1.4 and later):** when the app starts it checks this page for a newer release. If there is one, an update bar appears — click **Install now** and the app downloads the update (≈10 KB) and restarts. You can also use **Update ▾ → Check for updates online**, or turn the startup check off in **Settings**.
 
 **By hand:** updates are tiny `.sprupdate` files attached to each [release](../../releases). Either:
 - drag the `.sprupdate` file onto `Soundpad Recorder.exe`, or

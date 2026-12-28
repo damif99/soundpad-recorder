@@ -173,6 +173,7 @@ def group_app(t):
     app, run = make_app(s)
     run(1.2)
     t.ok("app starts", app.root.title().endswith("v" + s.VERSION))
+    t.ok("window appears by itself", run(3, lambda: app.root.state() == "normal" and app.root.winfo_viewable()))
     t.ok("record hotkeys are set", {"f9", "f10", "f6", "f7", "f8"} <= set(fake["keys"]), fake["keys"].keys())
 
     # clip saving, all the way into the list and Soundpad (the buffer is fed by hand)
@@ -374,33 +375,36 @@ def group_keys(t):
         press(*keys)
         run(0.3)
 
+    def next_key():
+        return next((x.cget("text") for x in find(w, s.ttk.Label) if str(x.cget("style")) == "KeyNext.TLabel"), None)
+
     def says(text):
         return any(text in str(x.cget("text")) for x in find(w, s.ttk.Label) + find(w, s.tk.Label))
-    t.ok("boxes start as Ctrl and Alt", bool(find(w, s.ttk.Button, "CTRL")) and bool(find(w, s.ttk.Button, "ALT")))
-    box("CTRL", "shift")
-    t.ok("box set to Shift", says("Next clip gets ALT+SHIFT+1"))
-    box("SHIFT", "esc")
-    t.ok("Esc leaves the box as it was", says("Next clip gets ALT+SHIFT+1"))
-    box("SHIFT", "f1")
-    t.ok("a box can be any key", says("Next clip gets ALT+F1+1"))
+    t.ok("boxes start as Ctrl and Alt", bool(find(w, s.ttk.Button, "Ctrl")) and bool(find(w, s.ttk.Button, "Alt")))
+    box("Ctrl", "shift")
+    t.ok("box set to Shift", next_key() == "Alt+Shift+1")
+    box("Shift", "esc")
+    t.ok("Esc leaves the box as it was", next_key() == "Alt+Shift+1")
+    box("Shift", "f1")
+    t.ok("a box can be any key", next_key() == "Alt+F1+1")
     box("F1", "f3")
     app.st["stop_all_key"], keep = "f3", app.st["stop_all_key"]
     find(w, s.ttk.Button, "Cancel")[0].invoke()
     w = settings()
-    t.ok("Cancel keeps the old rule", says("Next clip gets CTRL+ALT+4"))
-    box("CTRL", "f3")
+    t.ok("Cancel keeps the old rule", next_key() == "Ctrl+Alt+4")
+    box("Ctrl", "f3")
     t.ok("warns when a hold key already does something", says("F3 is also used for"))
     app.st["stop_all_key"] = keep
     offs = find(w, s.ttk.Button, "Off")
     offs[-2].invoke()
-    t.ok("Off: hold just one key", says("Next clip gets ALT+1"))
+    t.ok("Off: hold just one key", next_key() == "Alt+1")
     find(w, s.ttk.Button, "Save")[0].invoke()
     run(0.3)
     t.ok("rule saved", app.st["pool_hold"] == ["", "alt"] and app.st["hotkey_pool"][:2] == ["alt+1", "alt+2"], app.st["pool_hold"])
     t.ok("v1.21 rules show in the boxes", s.hold_boxes({"pool_hold": [], "pool_mods": "ctrl+alt+shift"}) == ["ctrl", "alt+shift"]
          and s.hold_boxes({"pool_hold": [], "pool_mods": "alt"}) == ["alt", ""])
     w = settings()
-    t.ok("rule remembered", says("Next clip gets ALT+1"))
+    t.ok("rule remembered", next_key() == "Alt+1")
     find(w, s.ttk.Radiobutton, "Use my own keys")[0].invoke()
     fake["msgs"].clear()
     find(w, s.ttk.Button, "Save")[0].invoke()
@@ -412,7 +416,7 @@ def group_keys(t):
     feed("f3", "down"); feed("a", "down"); feed("a", "down"); feed("f3", "up"); feed("a", "up")
     run(0.3)
     lst = find(w, s.tk.Listbox)[0]
-    want = ["F13", "F24", "CTRL+SHIFT+1", "F1", "F3", "A"]
+    want = ["F13", "F24", "Ctrl+Shift+1", "F1", "F3", "A"]
     t.ok("records a block of keys in order", list(lst.get(0, "end")) == want, lst.get(0, "end"))
     press("esc")
     run(0.2)
@@ -656,6 +660,34 @@ def group_list(t):
     t.ok("all columns fit in the window", sum(app.tree.column(x, "width") for x in app.tree["displaycolumns"])
          <= app.tree.winfo_width() < app.root.winfo_width() - 20,
          [app.tree.column(x, "width") for x in app.tree["displaycolumns"]] + [app.tree.winfo_width()])
+    # nothing gets pushed out or cut off, whatever the window size
+    app.show_update_banner("9.9", "https://x", "")
+    c.extend({"path": c[0]["path"], "title": f"more {i}", "hotkey": None} for i in range(30))
+    for size in ("940x520", "640x340", "1500x900"):
+        app.root.geometry(size)
+        app.refresh_list()
+        run(0.3)
+        shown = [x for x in app.tree["displaycolumns"]]
+        t.ok(f"{size}: buttons and columns fit", app.del_btn.winfo_rooty() + app.del_btn.winfo_height() <=
+             app.root.winfo_rooty() + app.root.winfo_height() and app.tree.winfo_height() > 60 and
+             sum(app.tree.column(x, "width") for x in shown) <= app.tree.winfo_width() and {"title", "hotkey"} <= set(shown),
+             (shown, app.tree.winfo_height()))
+        did = []
+        app.volume_dialog, app.play_selected = lambda: did.append("vol"), lambda: did.append("play")
+        for col, want in (("vol", "vol"), ("hotkey", "play")):
+            app.tree.see("0")
+            app.root.update()
+            box = app.tree.bbox("0", col) if col in shown else None
+            if box:
+                did.clear()
+                app.on_double_click(type("E", (), {"x": box[0] + 5, "y": box[1] + 5}))
+                t.ok(f"{size}: double-click on {col}", did == [want], did)
+        del app.volume_dialog, app.play_selected
+    del c[3:]
+    app.banner.pack_forget()
+    app.root.geometry("940x520")
+    app.refresh_list()
+    run(0.3)
     app.tag_filter.set("# Loud ones")
     app.refresh_list()
     n_loud = len(app.tree.get_children())
@@ -724,9 +756,14 @@ def group_editor(t):
         yield w
         for x in w.winfo_children():
             yield from walk(x)
-    a = time.time()
+    a = time.process_time()                                     # (own work only: other tests run at the same time)
+    app.change_keys()
+    took = time.process_time() - a
+    t.ok("Settings opens quickly", took < 0.6, took)
+    [w for w in app.root.winfo_children() if isinstance(w, s.tk.Toplevel) and w.winfo_viewable()][-1].destroy()
+    a = time.process_time()
     ed = s.ClipEditor(app, 0)
-    took = time.time() - a
+    took = time.process_time() - a
     left = [str(w) for w in walk(ed.win) if ctypes.windll.user32.GetUpdateRect(ctypes.c_void_p(w.winfo_id()), None, 0)]
     c = ctypes.c_int(0)
     ctypes.windll.dwmapi.DwmGetWindowAttribute(ctypes.c_void_p(s._u32.GetParent(s.c_void_p(ed.win.winfo_id()))), 14,
