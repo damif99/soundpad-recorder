@@ -303,7 +303,8 @@ def group_keys(t):
             feed(k, "up")
 
     clips = [{"path": f"C:\\x\\{i}.wav", "title": h, "hotkey": h} for i, h in enumerate(
-        ("ctrl+alt+1", "ctrl+alt+num 1", "ctrl+end", "ctrl+num 1", "f13", "f24", "alt+shift+a", "num enter", "ctrl+1", "ctrl+alt+8"))]
+        ("ctrl+alt+1", "ctrl+alt+num 1", "ctrl+end", "ctrl+num 1", "f13", "f24", "alt+shift+a", "num enter", "ctrl+1", "ctrl+alt+8",
+         "f1+a", "f1+num 1", "f13+1"))]
     app, run = make_app(s, clips=clips)
     run(0.3)
     names, hits = {c["path"]: c["title"] for c in clips}, []
@@ -322,6 +323,8 @@ def group_keys(t):
                        (("ctrl", "pad1"), ["ctrl+num 1"]), (("ctrl", "end"), ["ctrl+end"]), (("ctrl", "1"), ["ctrl+1"]),
                        (("f13",), ["f13"]), (("f13soft",), ["f13"]), (("f24",), ["f24"]),
                        (("alt", "shift", "a"), ["alt+shift+a"]), (("padenter",), ["num enter"]), (("enter",), []), (("ctrl", "alt", "up"), []),
+                       (("f1", "a"), ["f1+a"]), (("f1", "pad1"), ["f1+num 1"]), (("f1", "end"), []),
+                       (("f13soft", "1"), ["f13", "f13+1"]), (("f13", "pad1"), ["f13", "f13+1"]),
                        (("pad1",), []), (("a",), [])):
         got = played(*keys)
         t.ok(f"{'+'.join(keys)} plays {want[0] if want else 'nothing'}", got == want, got)
@@ -363,6 +366,41 @@ def group_keys(t):
     app.st["clips"][:] = [{"path": f"C:\\x\\{i}.wav", "title": str(i), "hotkey": h}
                           for i, h in enumerate(("ctrl+alt+2", None, "ctrl+alt+1", "ctrl+alt+3"))]
     w = settings()
+
+    def box(now, *keys):
+        """Click the box showing `now`, then press keys."""
+        find(w, s.ttk.Button, now)[-1].invoke()
+        t.ok(f"box {now} asks for a key", bool(find(w, s.ttk.Button, "Press a key")))
+        press(*keys)
+        run(0.3)
+
+    def says(text):
+        return any(text in str(x.cget("text")) for x in find(w, s.ttk.Label) + find(w, s.tk.Label))
+    t.ok("boxes start as Ctrl and Alt", bool(find(w, s.ttk.Button, "CTRL")) and bool(find(w, s.ttk.Button, "ALT")))
+    box("CTRL", "shift")
+    t.ok("box set to Shift", says("Next clip gets ALT+SHIFT+1"))
+    box("SHIFT", "esc")
+    t.ok("Esc leaves the box as it was", says("Next clip gets ALT+SHIFT+1"))
+    box("SHIFT", "f1")
+    t.ok("a box can be any key", says("Next clip gets ALT+F1+1"))
+    box("F1", "f3")
+    app.st["stop_all_key"], keep = "f3", app.st["stop_all_key"]
+    find(w, s.ttk.Button, "Cancel")[0].invoke()
+    w = settings()
+    t.ok("Cancel keeps the old rule", says("Next clip gets CTRL+ALT+4"))
+    box("CTRL", "f3")
+    t.ok("warns when a hold key already does something", says("F3 is also used for"))
+    app.st["stop_all_key"] = keep
+    offs = find(w, s.ttk.Button, "Off")
+    offs[-2].invoke()
+    t.ok("Off: hold just one key", says("Next clip gets ALT+1"))
+    find(w, s.ttk.Button, "Save")[0].invoke()
+    run(0.3)
+    t.ok("rule saved", app.st["pool_hold"] == ["", "alt"] and app.st["hotkey_pool"][:2] == ["alt+1", "alt+2"], app.st["pool_hold"])
+    t.ok("v1.21 rules show in the boxes", s.hold_boxes({"pool_hold": [], "pool_mods": "ctrl+alt+shift"}) == ["ctrl", "alt+shift"]
+         and s.hold_boxes({"pool_hold": [], "pool_mods": "alt"}) == ["alt", ""])
+    w = settings()
+    t.ok("rule remembered", says("Next clip gets ALT+1"))
     find(w, s.ttk.Radiobutton, "Use my own keys")[0].invoke()
     fake["msgs"].clear()
     find(w, s.ttk.Button, "Save")[0].invoke()

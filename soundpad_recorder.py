@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.21"        # bump this before running make_update.py
+VERSION = "1.22"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -74,6 +74,7 @@ DEFAULTS = {
     "hotkey_pool": [f"ctrl+alt+{k}" for k in "1234567890qwertyuiopasdfghjklzxcvbnm"],   # for new clips
     "pool_mode": "rule",             # where hotkey_pool comes from: "rule" | "block" (recorded keys)
     "pool_mods": "ctrl+alt",         # the rule: keys to hold ...
+    "pool_hold": [],                 # ... as set in the two boxes (hold_boxes)
     "pool_keys": "both",             # ... and what comes after (KEY_SETS)
     "pool_block": [],                # the recorded keys
     "clips": [],                     # [{"path":..., "title":..., "hotkey":...}]
@@ -1486,16 +1487,8 @@ class App:
             if not key:          # key set to OFF
                 return
             try:
-                if "num " in key:              # only from the number pad
-                    go = lambda: pressed_on_pad() is not False and fn()
-                elif shares_pad_key(key, pad_used):   # that number pad key has its own job
-                    digit = key[-1].isdigit()
-                    go = lambda: pressed_on_pad() in ((None,) if digit else (None, False)) and fn()
-                elif key[-1] in "0123456789.,*" and not re.search(r"f\d+$", key):
-                    # a plain 1 also works from the number pad, but not from End, which has pad 1's code
-                    go = lambda: pressed_on_pad() is not False and fn()
-                else:
-                    go = fn
+                ok = pad_check(key, pad_used)
+                go = lambda: ok() and fn()
                 for code in hotkey_codes(key):
                     self.hotkey_handles.append(keyboard.add_hotkey(code, go, suppress=False))
             except Exception as e:
@@ -1933,8 +1926,7 @@ class App:
         pool_box = ttk.LabelFrame(tab_keys, text="Keys for new clips  (handed out in this order)", padding=8)
         pool_box.grid(row=1, column=0, padx=10, pady=4, sticky="we")
         mode = tk.StringVar(value=self.st["pool_mode"])
-        held = [m for m in ("ctrl", "alt", "shift")]
-        mod_vars = {m: tk.BooleanVar(value=m in self.st["pool_mods"].split("+")) for m in held}
+        hold = hold_boxes(self.st)
         labels = {k: v[0] for k, v in KEY_SETS.items()}
         after = tk.StringVar(value=labels.get(self.st["pool_keys"], labels["both"]))
         block = list(self.st["pool_block"])
@@ -1945,11 +1937,36 @@ class App:
                         command=lambda: show_pool()).grid(row=0, column=0, sticky="w")
         rule_row = ttk.Frame(pool_box)
         rule_row.grid(row=0, column=1, sticky="w", padx=(8, 0))
-        for m in held:
-            ttk.Checkbutton(rule_row, text=m.capitalize(), variable=mod_vars[m],
-                            command=lambda: (mode.set("rule"), show_pool())).pack(side="left", padx=(0, 8))
-        ttk.Label(rule_row, text="+").pack(side="left", padx=(0, 8))
-        after_box = ttk.Combobox(rule_row, textvariable=after, values=list(labels.values()), state="readonly", width=22)
+        hold_btns = []
+
+        def set_hold(n, combo):
+            hold[n] = combo
+            mode.set("rule")
+            show_pool()
+
+        def bind_hold(n):
+            if busy["key"]:
+                return
+            stop_recording()
+            busy["key"] = f"hold{n}"
+            show_pool()
+
+            def done(combo):
+                busy["key"] = None
+                if not win.winfo_exists():
+                    self.register_hotkeys()
+                elif combo:
+                    set_hold(n, combo)
+                else:
+                    show_pool()
+            self.capture_combo(done)
+        for n in (0, 1):
+            b = ttk.Button(rule_row, width=11, command=lambda n=n: bind_hold(n))
+            b.pack(side="left")
+            hold_btns.append(b)
+            ttk.Button(rule_row, text="Off", width=4, command=lambda n=n: set_hold(n, "")).pack(side="left", padx=(3, 0))
+            ttk.Label(rule_row, text="+").pack(side="left", padx=5)
+        after_box = ttk.Combobox(rule_row, textvariable=after, values=list(labels.values()), state="readonly", width=21)
         after_box.pack(side="left")
         after_box.bind("<<ComboboxSelected>>", lambda e: (mode.set("rule"), show_pool(), after_box.selection_clear()))
 
@@ -1986,13 +2003,28 @@ class App:
                   ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         def rule():
-            return ("+".join(m for m in held if mod_vars[m].get()),
+            return ("+".join(k for k in hold if k),
                     next((k for k, v in labels.items() if v == after.get()), "both"))
 
         def pool_now():
             return list(block) if mode.get() == "block" else rule_keys(*rule())
 
+        def hold_warning():
+            """A hold key that isn't Ctrl, Alt or Shift still does its normal job."""
+            for k in "+".join(k for k in hold if k).split("+"):
+                if not k or k in _MOD_NAMES:
+                    continue
+                label = next((lbl for b, lbl in self.BASE_KEYS if same_key(pending[b], k)), None)
+                clip = next((c["title"] for c in self.st["clips"] if same_key(c.get("hotkey"), k)), None)
+                if label or clip:
+                    return f"{keyname(k)} is also used for \"{label or clip}\", which will happen each time you hold it."
+                if not re.fullmatch(r"f\d+", k):
+                    return f"{keyname(k)} still does its normal job (like typing) while you hold it."
+            return ""
+
         def show_pool():
+            for n, b in enumerate(hold_btns):
+                b.config(text="Press a key..." if busy["key"] == f"hold{n}" else keyname(hold[n]))
             if list(lst.get(0, "end")) != [keyname(k) for k in block]:
                 lst.delete(0, "end")
                 lst.insert("end", *[keyname(k) for k in block])
@@ -2002,7 +2034,7 @@ class App:
             if keys:
                 pool_lbl.config(text=f"{len(keys)} key{'s' if len(keys) != 1 else ''}, {len(keys) - len(free)} in use.  "
                                 + (f"Next clip gets {keyname(free[0])}" if free else "None free: new clips get no hotkey"))
-                warn_lbl.config(text=key_list_warning(keys))
+                warn_lbl.config(text=(mode.get() == "rule" and hold_warning()) or key_list_warning(keys))
             else:
                 pool_lbl.config(text="No keys yet" if mode.get() == "block" else "No keys")
                 warn_lbl.config(text="Click \"Record my keys\" and press each key you want, in order."
@@ -2114,8 +2146,7 @@ class App:
                     pending[k] = DEFAULTS[k]
                 toggle.set(False)
                 mode.set(DEFAULTS["pool_mode"])
-                for m, v in mod_vars.items():
-                    v.set(m in DEFAULTS["pool_mods"].split("+"))
+                hold[:] = hold_boxes(DEFAULTS)
                 after.set(labels[DEFAULTS["pool_keys"]])
                 move.set(False)
                 refresh_buttons()
@@ -2162,6 +2193,7 @@ class App:
                         c["hotkey"] = None
             self.st["pool_mode"], self.st["pool_block"] = mode.get(), list(block)
             self.st["pool_mods"], self.st["pool_keys"] = rule()
+            self.st["pool_hold"] = list(hold)
             self.st["hotkey_pool"] = pool_now()
             if move.get():
                 left = self.move_clips_to_pool()
@@ -2608,7 +2640,8 @@ def join_combo(names):
     """['shift', 'a', 'left ctrl'] -> 'ctrl+shift+a'."""
     mods = {_MOD_NAMES[n] for n in names if n in _MOD_NAMES}
     return "+".join([m for m in ("ctrl", "alt", "shift", "windows") if m in mods]
-                    + sorted({n for n in names if n and n not in _MOD_NAMES}))
+                    + sorted({n for n in names if n and n not in _MOD_NAMES},
+                             key=lambda n: (len(n) == 1 or n.startswith("num "), n)))      # f9+1, not 1+f9
 
 
 def hotkey_codes(combo):
@@ -2616,38 +2649,46 @@ def hotkey_codes(combo):
     Number pad keys go by scan code, as its names can't say which 1. F13-F24 are added twice: some
     macro pad software sends them without a scan code, and the library then reports minus the key code.
     (Always flat tuples: it misreads nested ones as a separate hotkey per key.)"""
-    *mods, key = combo.split("+")
-    if key in _PAD_SCANS:
-        return [(*mods, _PAD_SCANS[key])]
-    if re.fullmatch(r"f(1[3-9]|2[0-4])", key):
-        return [combo, (*mods, -_vk_of(key))]
-    return [combo]
+    out = [()]
+    for k in combo.split("+"):
+        ways = [_PAD_SCANS.get(k, k)]
+        if re.fullmatch(r"f(1[3-9]|2[0-4])", k):
+            ways.append(-_vk_of(k))
+        out = [o + (w,) for o in out for w in ways]
+    return ["+".join(o) if all(isinstance(k, str) for k in o) else o for o in out]
 
 
-def pressed_on_pad():
-    """Is the key being pressed right now on the number pad? None if unknown."""
-    try:
-        for e in list(keyboard._pressed_events.values()):
-            if e.scan_code in _PAD_KEYS:
-                return bool(e.is_keypad)
-    except Exception:
-        pass
-    return None
+def pad_check(combo, pad_combos):
+    """Number pad keys share scan codes with other keys (pad 1 = End, and also counts as "1").
+    Returns a function that tells, while the keys are down, if it's really this combo."""
+    parts = combo.split("+")
+    want = {}                             # scan code -> on the pad? (when that key is down)
+    for k in parts:
+        if k in _PAD_SCANS:
+            want[_PAD_SCANS[k]] = True
+            continue
+        try:
+            shared = [c for c in keyboard.key_to_scan_codes(k) if c in _PAD_KEYS]
+        except Exception:
+            continue
+        for c in shared:
+            twin = {_PAD_KEYS[c]} | (set(parts) - {k})
+            if any(set(p.split("+")) == twin for p in pad_combos):
+                want[c] = None if k in "0123456789.,*" else False      # that pad key has its own job
+            elif k in "0123456789.,*":
+                want[c] = True            # a plain 1 also works on the pad, but not from End
 
-
-def shares_pad_key(combo, pad_combos):
-    """Would pressing one of pad_combos ('ctrl+num 1') also set off this one ('ctrl+1', 'ctrl+end')?"""
-    me = combo_id(combo)
-    try:
-        codes = set(keyboard.key_to_scan_codes(combo.split("+")[-1]))
-    except Exception:
-        return False
-    return bool(me) and any(combo_id(p)[0] == me[0] and _PAD_SCANS.get(p.split("+")[-1]) in codes
-                            for p in pad_combos if combo_id(p))
+    def ok():
+        try:
+            down = {e.scan_code: bool(e.is_keypad) for e in list(keyboard._pressed_events.values())}
+        except Exception:
+            return True
+        return all(c not in down or down[c] is on for c, on in want.items())
+    return ok
 
 
 def key_id(combo):
-    return combo_id(combo) or combo
+    return combo_id(combo) or (frozenset(combo.split("+")) if combo else None)
 
 
 # ---- which hotkeys new clips get
@@ -2660,13 +2701,21 @@ KEY_SETS = {"both": ("Numbers, then letters", [*"1234567890", *_LETTERS]),
             "pad": ("Number pad (0-9)", [f"num {i}" for i in range(1, 10)] + ["num 0"])}
 
 
-def rule_keys(mods, keys):
+def rule_keys(hold, keys):
     """The list of hotkeys a rule makes, e.g. ('alt+shift', 'letters') -> alt+shift+q, ..."""
-    mods = [m for m in ("ctrl", "alt", "shift") if m in (mods or "").split("+")]
-    out = ["+".join([*mods, k]) for k in KEY_SETS.get(keys, KEY_SETS["both"])[1]]
-    if "shift" in mods and keys == "pad":
+    hold = [k for k in (hold or "").split("+") if k]
+    if "shift" in hold and keys == "pad":
         return []                                   # Windows turns Shift + pad into arrows, End, ...
-    return [k for k in out if not ("alt" in mods and "ctrl" not in mods and k.endswith("+f4"))]     # closes windows
+    return [join_combo([*hold, k]) for k in KEY_SETS.get(keys, KEY_SETS["both"])[1]
+            if k not in hold and not (k == "f4" and "alt" in hold and "ctrl" not in hold)]      # closes windows
+
+
+def hold_boxes(st):
+    """What the rule's two "hold" boxes show. (v1.21 only saved them joined together.)"""
+    if len(st["pool_hold"]) == 2:
+        return [str(k or "") for k in st["pool_hold"]]
+    first, _, rest = st["pool_mods"].partition("+")
+    return [first, rest]
 
 
 def key_list_warning(keys):
@@ -2681,6 +2730,8 @@ def key_list_warning(keys):
         return "Ctrl + a letter is copy, paste, save... in most apps. Add Alt or Shift to avoid that."
     if any(m == {"alt"} and 0x60 <= vk <= 0x69 for m, vk in ids):
         return "Alt + number pad types symbols in Windows. Add Ctrl to avoid that."
+    if any("windows" in m for m, _ in ids):
+        return "Windows uses many Win + key shortcuts itself, and those would happen too."
     try:
         languages = _u32.GetKeyboardLayoutList(0, None)
     except Exception:
@@ -2694,7 +2745,7 @@ def same_key(a, b):
     if not a or not b:
         return False
     ia, ib = combo_id(a), combo_id(b)
-    return a == b if ia is None or ib is None else ia == ib
+    return key_id(a) == key_id(b) if ia is None or ib is None else ia == ib
 
 
 def _sp_ids(bits, vk):
@@ -2809,6 +2860,8 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.22": "• Keys for new clips: the keys you hold are now two boxes you can set to any key\n"
+            "   (Settings → Hotkeys: click a box and press the key, or Off to hold just one)",
     "1.21": "• Choose which hotkeys new clips get: Settings → Hotkeys → Keys for new clips.\n"
             "   Make a rule (like Alt+Shift+a letter), or record your own block of keys\n"
             "   from a macro pad or a keyboard with extra keys\n"

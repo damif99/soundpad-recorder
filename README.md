@@ -31,7 +31,7 @@ Every saved clip is:
 2. added to your Soundpad list automatically,
 3. given its own play hotkey, which plays it through Soundpad (speakers + mic).
 
-**Your own keys for new clips:** *Settings → Hotkeys → Keys for new clips*. Make a rule (Ctrl / Alt / Shift + numbers, letters, F-keys or the number pad), or click **Record my keys** and press a block of keys in the order you want. For a macro pad or extra keys, set them to send F13–F24 or combos like Ctrl+Alt+Shift+1 in the pad's own software first: a key that just sends "1" looks the same as the 1 on your keyboard.
+**Your own keys for new clips:** *Settings → Hotkeys → Keys for new clips*. Make a rule (click the two boxes to set which keys to hold, then pick numbers, letters, F-keys or the number pad), or click **Record my keys** and press a block of keys in the order you want. For a macro pad or extra keys, set them to send F13–F24 or combos like Ctrl+Alt+Shift+1 in the pad's own software first: a key that just sends "1" looks the same as the 1 on your keyboard.
 
 All keys can be rebound in **Settings** — click a key's button and press the combo you want. You can also set clip lengths, turn keys off, use one key to start *and* stop recording, and change the save folder.
 
