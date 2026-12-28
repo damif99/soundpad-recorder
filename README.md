@@ -63,6 +63,10 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 
 **Delete** moves the .wav to the Recycle Bin. To get one back: restore it from the Recycle Bin, then drag it onto the app.
 
+**Sound meter:** the bar next to *Listening* moves when the app can hear your PC. If it stays at *nothing playing* while you hear sound, check *Settings → Speaker to record*.
+
+**Backup:** *More ▾ → Back up everything…* saves all your clips, hotkeys and settings in one `.sprbackup` file. Keep it on another drive or in the cloud. *More ▾ → Restore from backup…* (or drag the file onto the window) brings them back on this PC or a new one. It never deletes or overwrites clips you already have. Sounds you added to Soundpad yourself aren't included.
+
 **Auto-level new clips** (Settings, off by default) makes every new recording/import about the same loudness.
 
 ## Desktop shortcut

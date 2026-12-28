@@ -1,0 +1,573 @@
+"""
+Release check: run this before every release. It must end with ALL PASSED.
+
+    python run_tests.py                 everything (about a minute)
+    python run_tests.py backup capture  only these groups
+
+Safe to run while you use the PC: it works in temporary folders with a pretend Soundpad and
+pretend hotkeys, and never touches your real clips, settings, Soundpad list or Windows settings.
+Its windows open on a hidden desktop, so nothing pops up or takes focus from a game.
+The "capture" group plays a very quiet tone for a few seconds.
+
+Old versions of the app go in old_exes/ (e.g. v1.5.exe). Updates run INSIDE those, so the new
+code is really started in each one.
+"""
+import ast
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(HERE, "soundpad_recorder.py")
+NEED_EXES = ("v1.3.exe", "v1.5.exe")          # oldest on GitHub, and one people really use
+
+# Runs before the app starts, in our Python and inside the old exes: no contact with the real PC.
+ISOLATE = r'''
+def _isolate():
+    global LEGACY_STATE_FILE
+    assert os.path.exists(os.path.join(os.environ["APPDATA"], "SPR_TEST")), "not a test folder"
+    LEGACY_STATE_FILE = os.path.join(DATA_DIR, "none.json")
+    DEFAULTS["save_dir"] = os.path.join(os.environ["APPDATA"], "clips")
+    fake = {"list": [], "cmds": [], "msgs": [], "keys": {}, "answer": True}
+    def send(self, cmd, retries=5):
+        fake["cmds"].append(cmd)
+        if cmd.startswith("DoAddSound"):
+            fake["list"].append(cmd[cmd.index('"') + 1:cmd.rindex('"')])
+        if cmd.startswith("GetSoundlist"):
+            from xml.sax.saxutils import quoteattr
+            return "<Soundlist>" + "".join(f'<Sound index="{i + 1}" url={quoteattr(u)} title="x"/>'
+                                           for i, u in enumerate(fake["list"])) + "</Soundlist>"
+        return "R-200"
+    Soundpad.send = send
+    App.ensure_soundpad = lambda self: None
+    def no_tray(*a, **k): raise RuntimeError("off in tests")
+    globals()["TrayIcon"] = no_tray
+    globals()["set_autostart"] = lambda on: None
+    globals()["get_autostart"] = lambda: None
+    globals()["play_chime"] = lambda ok=True: None
+    globals()["fetch_latest_release"] = lambda *a, **k: (VERSION, "", "")
+    globals()["move_to_recycle_bin"] = lambda p: (os.remove(p), True)[1]
+    globals()["cleanup_stale_temp_dirs"] = lambda: None
+    keyboard.add_hotkey = lambda k, fn, **kw: fake["keys"].__setitem__(k, fn) or k
+    keyboard.remove_hotkey = lambda k: fake["keys"].pop(k, None)
+    keyboard.unhook_all = lambda: None
+    for n in ("showinfo", "showwarning", "showerror", "askyesno", "askyesnocancel", "askokcancel"):
+        setattr(messagebox, n, lambda t="", m="", n=n, **k: (fake["msgs"].append((n, m)), fake["answer"])[1])
+    return fake
+'''
+
+
+DESKTOP = "SoundpadRecorderTests"
+
+
+def hide_windows():
+    """Put this process's windows on a separate desktop nobody sees."""
+    import ctypes
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.CreateDesktopW.restype = ctypes.c_void_p
+    u.CreateDesktopW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                                 ctypes.c_void_p]
+    u.SetThreadDesktop.argtypes = [ctypes.c_void_p]
+    h = u.CreateDesktopW(DESKTOP, None, None, 0, 0x10000000, None)
+    if not h or not u.SetThreadDesktop(h):
+        raise OSError(f"no hidden desktop (error {ctypes.get_last_error()})")
+
+
+def run_hidden(exe, env, timeout):
+    """Run a program on the hidden desktop and wait for it."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class SI(ctypes.Structure):
+        _fields_ = [("cb", w.DWORD), ("r", w.LPWSTR), ("lpDesktop", w.LPWSTR), ("title", w.LPWSTR)] + [
+            (n, w.DWORD) for n in ("x", "y", "xs", "ys", "xc", "yc", "fill", "flags")] + [
+            ("show", w.WORD), ("cb2", w.WORD), ("r2", ctypes.c_void_p), ("i", w.HANDLE), ("o", w.HANDLE), ("e", w.HANDLE)]
+
+    class PI(ctypes.Structure):
+        _fields_ = [("p", w.HANDLE), ("t", w.HANDLE), ("pid", w.DWORD), ("tid", w.DWORD)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateProcessW.argtypes = [w.LPCWSTR, w.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, w.BOOL, w.DWORD,
+                                 ctypes.c_void_p, w.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p]
+    k.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+    k.CloseHandle.argtypes = [w.HANDLE]
+    si, pi = SI(), PI()
+    si.cb, si.lpDesktop = ctypes.sizeof(SI), DESKTOP
+    block = ctypes.create_unicode_buffer("".join(f"{a}={b}\0" for a, b in sorted(env.items(), key=lambda x: x[0].upper())) + "\0")
+    if not k.CreateProcessW(exe, ctypes.create_unicode_buffer(f'"{exe}"'), None, None, False, 0x400, block, None,
+                            ctypes.byref(si), ctypes.byref(pi)):
+        raise OSError(f"couldn't start it (error {ctypes.get_last_error()})")
+    done = k.WaitForSingleObject(pi.p, int(timeout * 1000)) == 0
+    k.CloseHandle(pi.t)
+    k.CloseHandle(pi.p)
+    if not done:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pi.pid)], capture_output=True)
+        raise TimeoutError("it hung")
+
+
+# ------------------------------------------------------------------ test groups (each its own process)
+class T:
+    def __init__(self):
+        self.out = []
+
+    def ok(self, what, cond, detail=""):
+        self.out.append(["PASS" if cond else "FAIL", what, "" if cond else str(detail)[:600]])
+
+    def skip(self, what, why):
+        self.out.append(["SKIP", what, why])
+
+
+def load():
+    sys.path.insert(0, HERE)
+    import soundpad_recorder as s
+    exec(ISOLATE, s.__dict__)
+    return s, s._isolate()
+
+
+def make_app(s, seen=True, **st):
+    if seen:
+        s.save_state({"seen_help": True, "last_seen_version": s.VERSION, "auto_update_check": False, **st})
+    app = s.App()
+
+    def run(secs, until=None):
+        end = time.time() + secs
+        while time.time() < end and not (until and until()):
+            app.root.update()
+            time.sleep(0.01)
+        return until() if until else True
+    return app, run
+
+
+def noise(secs, seed=1, level=5000):
+    import numpy as np
+    return np.random.default_rng(seed).normal(0, level, (int(48000 * secs), 2)).clip(-32000, 32000).astype(np.int16)
+
+
+def group_code(t):
+    import re
+    src = open(SRC, encoding="utf-8").read()
+    ast.parse(src)
+    ver = re.search(r'^VERSION = "([^"]+)"', src, re.M).group(1)
+    s, _ = load()
+    t.ok("What's new has an entry for this version", ver in s.CHANGELOG, ver)
+    t.ok("versions compare correctly", s.version_tuple("1.10") > s.version_tuple("1.9") > s.version_tuple("1.8.9"))
+    launcher = open(os.path.join(HERE, "launcher.py"), encoding="utf-8").read()
+    ast.parse(launcher)
+    upd = os.path.join(os.environ["APPDATA"], "u.sprupdate")
+    import zipfile
+    with zipfile.ZipFile(upd, "w") as z:
+        z.writestr("manifest.json", json.dumps({"app": "SoundpadRecorder", "version": ver}))
+        z.write(SRC, "soundpad_recorder.py")
+    t.ok("update file installs", s.install_update_file(upd) == ver and
+         open(os.path.join(s.UPDATE_DIR, "soundpad_recorder.py"), encoding="utf-8").read() == src)
+
+
+def group_app(t):
+    s, fake = load()
+    tk, ttk = s.tk, s.ttk
+    app, run = make_app(s)
+    run(1.2)
+    t.ok("app starts", app.root.title().endswith("v" + s.VERSION))
+    t.ok("record hotkeys are set", {"f9", "f10", "f6", "f7", "f8"} <= set(fake["keys"]), fake["keys"].keys())
+
+    # clip saving, all the way into the list and Soundpad (the buffer is fed by hand)
+    class Buf(s.ReplayBuffer):
+        healthy = True
+
+        def should_restart(self):          # else the audio thread would start recording your real speaker
+            return False
+    b = Buf(10)
+    b.dev_name = "Test speaker"
+    real, app.buffer = app.buffer, b
+    for i in range(10):
+        b._push(noise(0.1, i).tobytes())
+    app.save_last(5)
+    run(0.5)
+    c = app.st["clips"]
+    t.ok("clip saved with a hotkey", len(c) == 1 and c[0]["hotkey"] == "ctrl+alt+1" and os.path.exists(c[0]["path"]), c)
+    t.ok("clip added to Soundpad", c and c[0]["path"] in fake["list"], fake["list"])
+    t.ok("clip shown in the list", len(app.tree.get_children()) == 1)
+    fake["keys"]["ctrl+alt+1"]()
+    t.ok("its hotkey plays it", run(3, lambda: any(x.startswith("DoPlaySound") for x in fake["cmds"])), fake["cmds"])
+    b.chunks.clear()
+    app.save_last(5)
+    run(0.3)
+    t.ok("empty buffer says which speaker", "Test speaker" in app.status.get() and len(c) == 1, app.status.get())
+    b.mute_until = 0                       # (the "nothing saved" chime above mutes for a moment)
+    b.start_manual()
+    b._push(noise(0.5).tobytes())
+    app.stop_manual()
+    run(0.4)
+    t.ok("manual recording saved", len(c) == 2, app.status.get())
+
+    app.do_rename(c[1], "Renamed & clip")
+    run(0.8)
+    t.ok("rename moves the file and Soundpad entry", os.path.exists(c[1]["path"]) and
+         c[1]["path"].endswith("Renamed & clip.wav") and c[1]["path"] in fake["list"], c[1])
+    app.search.set("renamed")
+    t.ok("search", len(app.tree.get_children()) == 1)
+    app.search.set("")
+    src = os.path.join(os.environ["APPDATA"], "horn.wav")
+    s.write_wav16(src, noise(0.4), 48000)
+    app.import_files([src])
+    t.ok("import a sound file", run(4, lambda: len(c) == 3), fake["msgs"])
+    app.toggle_favorite([0])
+    app.tree.selection_set("0", "1")
+    app.delete_selected()
+    run(0.5)
+    t.ok("delete removes clips but keeps favorites", len(c) == 2 and c[0].get("fav"), c)
+
+    def wins():
+        return [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_viewable()]
+
+    def find(w, cls, text=None):
+        out = []
+        for x in w.winfo_children():
+            if isinstance(x, cls) and (text is None or str(x.cget("text")) == text):
+                out.append(x)
+            out += find(x, cls, text)
+        return out
+    app.change_keys()
+    run(0.4)
+    w = wins()[-1]
+    t.ok("Settings opens and fits the screen", w.title() == "Settings" and w.winfo_height() < w.winfo_screenheight(),
+         w.winfo_height())
+    find(w, ttk.Button, "Save")[0].invoke()
+    run(0.3)
+    t.ok("Settings saves", not w.winfo_exists() and json.load(open(s.STATE_FILE, encoding="utf-8"))["clip_a_key"] == "f9")
+    app.show_help()
+    run(0.2)
+    app.show_whats_new([s.VERSION])
+    run(0.3)
+    t.ok("Help and What's new open", True)
+    for w in wins():
+        w.destroy()
+    app.tree.selection_set("0")
+    app.edit_selected()
+    run(0.8)
+    t.ok("clip editor opens", any(isinstance(x, tk.Toplevel) for x in wins()), fake["msgs"][-2:])
+    for w in wins():
+        w.destroy()
+
+    # sound meter
+    b._push(noise(0.05, level=9000).tobytes())
+    app.update_meter()
+    app.root.update()
+    t.ok("meter moves with sound", app.meter.coords(app.meter_bar)[2] > app.meter_w * 0.5, app.meter.coords(app.meter_bar))
+    t.ok("meter says nothing playing when quiet", run(5, lambda: app.meter_txt.cget("text") == "nothing playing"))
+    app.buffer = real
+    t.ok("no error boxes", not [m for m in fake["msgs"] if m[0] == "showerror"], fake["msgs"])
+    a = time.time()
+    app.quit()
+    t.ok("quits quickly", time.time() - a < 4, time.time() - a)
+
+
+def group_settings(t):
+    """Settings files from other versions, damaged ones, and a missing drive."""
+    s, fake = load()
+    free = next(d for d in "ZYXWVUTSRQ" if not os.path.exists(d + ":\\"))
+    app, run = make_app(s, save_dir=free + ":\\Gone\\Clips", player="auto", vmic_everywhere=True, vol_me=100,
+                        record_key="f5", clips=[{"path": free + ":\\Gone\\a.wav", "title": "a", "hotkey": "ctrl+alt+1"}])
+    t.ok("starts with old settings and a missing drive", run(3, lambda: bool(fake["msgs"])) and
+         "can't be reached" in fake["msgs"][0][1], fake["msgs"])
+    t.ok("new clips go to a folder that exists", os.path.isdir(app.st["save_dir"]), app.st["save_dir"])
+    t.ok("clip with a missing file still listed", len(app.tree.get_children()) == 1)
+    app.quit()
+    with open(s.STATE_FILE, "w") as f:
+        f.write('{"clips": [')
+    app, run = make_app(s, seen=False)
+    run(1)
+    t.ok("starts with a damaged settings file", app.st["clip_a_key"] == "f9")
+    app.quit()
+
+
+def group_capture(t):
+    """Real recording from your speakers, and following a speaker switch (only pretended to Windows)."""
+    import ctypes
+    s, _ = load()
+    ctypes.windll.ole32.CoInitializeEx(None, 0)
+    b = s.ReplayBuffer(2)
+    for i in range(3):
+        b._push(noise(0.05, i).tobytes())
+    t.ok("keeps what was pushed", len(b.grab(2)) == 7200, len(b.grab(2)))
+    t.ok("level is high for loud sound", b.level() > 0.7, b.level())
+    b._push(bytes(400))
+    t.ok("level is zero for silence", b.level() == 0)
+    b.mute_until = time.monotonic() + 9
+    b._push(noise(0.05).tobytes())
+    t.ok("own chime is kept out", b.level() == 0)
+    real, outs = s.default_output(), s.output_devices()
+    if not real:
+        return t.skip("real recording", "no speaker on this PC")
+    state = {"def": real, "pick": ""}
+    s.default_output = lambda: state["def"]
+    b = s.ReplayBuffer(6, device_fn=lambda: state["pick"])
+    tone = subprocess.Popen([sys.executable, "-c", (
+        "import numpy as np, pyaudiowpatch as p\n"
+        "pa=p.PyAudio(); t=np.arange(48000*12)/48000\n"
+        "x=(150*np.sin(2*np.pi*440*t)).astype(np.int16)\n"
+        "s=pa.open(format=p.paInt16,channels=2,rate=48000,output=True); s.write(np.repeat(x[:,None],2,1).tobytes())")])
+    try:
+        time.sleep(1.5)
+        b.start()
+        time.sleep(1.5)
+        t.ok("records what is playing", len(b.grab(5)) > b.rate * 0.8, f"{len(b.grab(5))} samples from {b.dev_name}")
+        t.ok("meter hears it", b.level() > 0, b.peak)
+        t.ok("no needless restart", not b.should_restart())
+        other = next((o for o in outs if o != real), None)
+        if other:
+            state["def"] = other
+            t.ok("notices a speaker switch", b.should_restart())
+            b.start()
+            t.ok("records the new speaker", b.dev_name == other, b.dev_name)
+            state["def"] = real
+            t.ok("notices switching back", b.should_restart())
+            b.start()
+            time.sleep(1.2)
+            t.ok("records again after switching back", len(b.grab(5)) > b.rate * 0.6, len(b.grab(5)))
+            state["pick"] = other
+            t.ok("uses the speaker picked in Settings", b.should_restart() and other in b.start()[0], b.dev_name)
+            state["pick"] = "Unplugged speaker"
+            t.ok("unplugged pick falls back", b.should_restart() and "isn't connected" in b.start()[0], b.dev_name)
+            t.ok("and stays there", not b.should_restart())
+        else:
+            t.skip("speaker switch", "only one speaker on this PC")
+    finally:
+        tone.kill()
+        b.close()
+    t.ok("all audio connections closed", s._pa_open == 0, s._pa_open)
+
+
+def group_effects(t):
+    import numpy as np
+    s, _ = load()
+    x = np.arange(int(48000 * 0.8)) / 48000
+    a = (9000 * np.sin(2 * np.pi * 180 * x) * (1 + 0.3 * np.sin(2 * np.pi * 5 * x))).astype(np.int16)
+    a = np.repeat(a[:, None], 2, 1)
+    bad = []
+    for name, e in s.EFFECT_PRESETS.items():
+        try:
+            y = s.apply_effects(a, 48000, {**s.EFFECT_DEFAULTS, **e})
+            if len(y) < 4800 or not np.isfinite(np.asarray(y, float)).all() or (s.effects_active({**s.EFFECT_DEFAULTS, **e})
+                                                                               and np.abs(y.astype(int)).max() < 50):
+                bad.append(name)
+        except Exception as err:
+            bad.append(f"{name}: {err!r}")
+    t.ok(f"all {len(s.EFFECT_PRESETS)} effect presets make sound", not bad, bad)
+
+
+def group_backup(t):
+    import zipfile
+    s, fake = load()
+    tmp = os.environ["APPDATA"]
+    d1, d2 = os.path.join(tmp, "pc1"), os.path.join(tmp, "pc2")
+    os.makedirs(d1)
+    clips = []
+    for i, name in enumerate(["Laugh", "Café & naïve 😀", "Boom"]):
+        p = os.path.join(d1, f"{name}.wav")
+        s.write_wav16(p, noise(0.3, i + 10), 48000)
+        clips.append({"path": p, "title": name, "hotkey": f"ctrl+alt+{i + 1}", **({"fav": True} if i == 1 else {})})
+    os.makedirs(s.ORIG_DIR, exist_ok=True)
+    s.write_wav16(s.original_backup_path(clips[0]["path"]), noise(0.6, 50), 48000)
+    pc1 = {**json.loads(json.dumps(s.DEFAULTS)), "save_dir": d1, "clip_a_seconds": 7, "rec_start_key": "f4", "stop_all_key": None,
+           "clips": clips + [{"path": os.path.join(d1, "gone.wav"), "title": "Gone", "hotkey": None}]}
+    out = os.path.join(tmp, "b.sprbackup")
+    t.ok("backup counts clips and names unreadable ones", s.write_backup(pc1, out) == (3, ["Gone"]))
+    t.ok("no private paths in the backup", d1 not in zipfile.ZipFile(out).read("backup.json").decode("utf-8")
+         and "save_dir" not in s.read_backup_info(out)["settings"])
+
+    def raw(p):
+        return open(p, "rb").read()
+    pc2 = {**json.loads(json.dumps(s.DEFAULTS)), "save_dir": d2, "clips": []}
+    r = s.restore_backup(pc2, out, True)
+    t.ok("new PC: every clip identical", [raw(c["path"]) for c in pc2["clips"]] == [raw(c["path"]) for c in clips], r)
+    t.ok("new PC: names, hotkeys, favorites", [(c["title"], c["hotkey"], bool(c.get("fav"))) for c in pc2["clips"]]
+         == [(c["title"], c["hotkey"], bool(c.get("fav"))) for c in clips], pc2["clips"])
+    t.ok("new PC: settings back, folder kept", (pc2["clip_a_seconds"], pc2["rec_start_key"], pc2["stop_all_key"],
+         pc2["save_dir"]) == (7, "f4", None, d2), pc2)
+    t.ok("edited clip can still restore its original", raw(s.original_backup_path(pc2["clips"][0]["path"]))
+         == raw(s.original_backup_path(clips[0]["path"])))
+    t.ok("recorded date kept", abs(pc2["clips"][0]["added"] - os.stat(clips[0]["path"]).st_ctime) < 2)
+    before = json.dumps(pc2)
+    r = s.restore_backup(pc2, out, True)
+    t.ok("restoring twice adds nothing", r["same"] == 3 and not r["files"] and json.dumps(pc2) == before, r)
+
+    os.makedirs(os.path.join(tmp, "pc3"))
+    mine = os.path.join(tmp, "pc3", "Laugh.wav")
+    s.write_wav16(mine, noise(0.2, 99), 48000)
+    keep = raw(mine)
+    pc3 = {**json.loads(json.dumps(s.DEFAULTS)), "save_dir": os.path.join(tmp, "pc3"),
+           "clips": [{"path": mine, "title": "Laugh", "hotkey": "ctrl+alt+1"},
+                     {"path": os.path.join(tmp, "nope", "Boom.wav"), "title": "Boom", "hotkey": "f12"}]}
+    r = s.restore_backup(pc3, out, False)
+    t.ok("your own clip with the same name is untouched", raw(mine) == keep and pc3["clips"][0]["path"] == mine)
+    t.ok("taken hotkey gets a free one", len(r["rekeyed"]) == 1 and
+         len({c["hotkey"] for c in pc3["clips"]}) == len(pc3["clips"]) == 4, (r, pc3["clips"]))
+    t.ok("lost file comes back to its clip", raw(pc3["clips"][1]["path"]) == raw(clips[2]["path"])
+         and pc3["clips"][1]["hotkey"] == "f12", pc3["clips"][1])
+    t.ok("'only clips' leaves settings alone", pc3["clip_a_seconds"] == 5)
+
+    def refused(name, data):
+        p = os.path.join(tmp, name)
+        with open(p, "wb") as f:
+            f.write(data)
+        try:
+            s.read_backup_info(p)
+            return False
+        except ValueError:
+            return True
+    good = raw(out)
+    t.ok("junk and cut-off files are refused", refused("junk", b"hello") and refused("cut", good[:len(good) // 2]))
+    evil = os.path.join(tmp, "evil.sprbackup")
+    with zipfile.ZipFile(evil, "w") as z:
+        z.writestr("x.wav", b"not audio")
+        z.writestr("backup.json", json.dumps({"app": "SoundpadRecorder", "format": 1, "settings": {"clip_a_seconds": "x", "clips": 5},
+                   "clips": [{"title": "..\\..\\evil", "file": "x.wav"}, {"title": "nofile"}, 7]}))
+    pc4 = {**json.loads(json.dumps(s.DEFAULTS)), "save_dir": os.path.join(tmp, "pc4"), "clips": []}
+    r = s.restore_backup(pc4, evil, True)
+    t.ok("bad entries are skipped safely", len(r["failed"]) == 3 and not pc4["clips"] and pc4["clip_a_seconds"] == 5
+         and not os.listdir(pc4["save_dir"]), r)
+
+    # through the real window
+    app, run = make_app(s, save_dir=d1, clips=clips)
+    run(0.6)
+    out2 = os.path.join(tmp, "ui.sprbackup")
+    app.start_backup(out2)
+    t.ok("window: backup finishes", run(8, lambda: any("Backup saved" in m[1] for m in fake["msgs"])), fake["msgs"])
+    app.st["clips"].clear()
+    app.st["save_dir"] = os.path.join(tmp, "pc5")
+    app.ask_restore(out2)
+    t.ok("window: restore finishes", run(8, lambda: any("3 clips restored" in m[1] for m in fake["msgs"])), fake["msgs"])
+    run(0.3)
+    t.ok("window: list, hotkeys, Soundpad and disk updated", len(app.tree.get_children()) == 3 and
+         "ctrl+alt+3" in fake["keys"] and len(fake["list"]) == 3 and
+         len(json.load(open(s.STATE_FILE, encoding="utf-8"))["clips"]) == 3, fake["list"])
+    app.quit()
+
+
+def group_oldexe(t):
+    """Starts the real app from the new code inside each old exe."""
+    src = open(SRC, encoding="utf-8").read()
+    nl = chr(10)
+    probe = ISOLATE + r'''
+def main():
+    import traceback
+    res = {}
+    try:
+        fake = _isolate()
+        save_state({"seen_help": True, "last_seen_version": VERSION, "auto_update_check": False})
+        app = App()
+        def run(secs):
+            end = time.time() + secs
+            while time.time() < end:
+                app.root.update(); time.sleep(0.01)
+        run(2.5)
+        res["listen"] = app.listen.get()
+        p = os.path.join(os.environ["APPDATA"], "n.wav")
+        x = (np.random.default_rng(1).normal(0, 4000, (24000, 2))).astype(np.int16)
+        write_wav16(p, x, 48000)
+        app.import_files([p]); run(1.5)
+        app.change_keys(); run(0.4)
+        out = os.path.join(os.environ["APPDATA"], "b" + BACKUP_EXT)
+        write_backup(app.st, out)
+        st2 = dict(app.st, clips=[], save_dir=os.path.join(os.environ["APPDATA"], "r"))
+        res["restored"] = len(restore_backup(st2, out)["files"])
+        res["effects"] = sum(len(apply_effects(x, 48000, {**EFFECT_DEFAULTS, **e})) > 0 for e in EFFECT_PRESETS.values())
+        res["presets"] = len(EFFECT_PRESETS)
+        res["errors"] = [m for m in fake["msgs"] if m[0] == "showerror"]
+        app.quit()
+    except BaseException:
+        res["crash"] = traceback.format_exc()[-900:]
+    with open(os.path.join(os.environ["APPDATA"], "probe.json"), "w") as f:
+        json.dump(res, f)
+'''
+    code = src.replace(nl + "def main():", nl + "def _real_main():", 1)
+    code = code.replace(nl + 'if __name__ == "__main__":', probe + nl + 'if __name__ == "__main__":')
+    code = code[:code.index('VERSION = "')] + 'VERSION = "999.0"' + code[code.index('"', code.index('VERSION = "') + 11) + 1:]
+    exes = sorted(glob.glob(os.path.join(HERE, "old_exes", "*.exe")))
+    for name in NEED_EXES:
+        if name not in [os.path.basename(e) for e in exes]:
+            t.skip(f"starts inside {name}", f"put that version's exe in old_exes/{name}")
+    for exe in exes:
+        name = os.path.basename(exe)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "check_old_exe.py"), exe], capture_output=True, text=True)
+        t.ok(f"{name} has every module we import", r.returncode == 0, r.stdout + r.stderr[-300:])
+        data = os.path.join(os.environ["APPDATA"], name)
+        app = os.path.join(data, "SoundpadRecorder", "app")
+        os.makedirs(app)
+        open(os.path.join(data, "SPR_TEST"), "w").close()
+        with open(os.path.join(app, "soundpad_recorder.py"), "w", encoding="utf-8") as f:
+            f.write(code)
+        with open(os.path.join(app, "version.txt"), "w") as f:
+            f.write("999.0")
+        try:
+            run_hidden(exe, dict(os.environ, APPDATA=data), 70)
+            res = json.load(open(os.path.join(data, "probe.json")))
+        except Exception as e:
+            res = {"crash": repr(e)}
+        t.ok(f"app runs inside {name}", "crash" not in res and "Listening:" in res["listen"] and res["restored"] == 1
+             and res["effects"] == res["presets"] and not res["errors"], res)
+
+
+GROUPS = {k[6:]: v for k, v in list(globals().items()) if k.startswith("group_")}
+
+
+def child(name):
+    t = T()
+    try:
+        hide_windows()
+        GROUPS[name](t)
+    except BaseException:
+        import traceback
+        t.ok(f"{name} ran to the end", False, traceback.format_exc()[-1200:])
+    with open(os.path.join(os.environ["APPDATA"], "result.json"), "w", encoding="utf-8") as f:
+        json.dump(t.out, f)
+        f.flush()
+    os._exit(0)
+
+
+def main():
+    names = sys.argv[1:] or list(GROUPS)
+    unknown = [n for n in names if n not in GROUPS]
+    if unknown:
+        raise SystemExit(f"Unknown group: {unknown}. Groups: {', '.join(GROUPS)}")
+    begin, jobs = time.time(), []
+    for n in names:                                    # side by side, each with its own folders
+        d = tempfile.mkdtemp(prefix=f"sprtest_{n}_")
+        open(os.path.join(d, "SPR_TEST"), "w").close()
+        log = open(os.path.join(d, "log.txt"), "w", encoding="utf-8")
+        env = dict(os.environ, APPDATA=d, PYTHONIOENCODING="utf-8", PYTHONFAULTHANDLER="1")
+        jobs.append((n, d, log, subprocess.Popen([sys.executable, os.path.abspath(__file__), "--child", n],
+                                                 env=env, stdout=log, stderr=log)))
+    failed = skipped = passed = 0
+    for n, d, log, p in jobs:
+        try:
+            code = p.wait(timeout=max(1, 170 - (time.time() - begin)))
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            code = "timed out"
+        log.close()
+        try:
+            res = json.load(open(os.path.join(d, "result.json"), encoding="utf-8"))
+        except Exception:
+            tail = open(os.path.join(d, "log.txt"), encoding="utf-8", errors="replace").read()[-1200:]
+            res = [["FAIL", f"{n} crashed or hung ({code})", tail]]
+        print(f"\n{n}")
+        for state, what, detail in res:
+            print(f"  {state}  {what}" + (f"\n        {detail}" if detail else ""))
+            failed, skipped, passed = failed + (state == "FAIL"), skipped + (state == "SKIP"), passed + (state == "PASS")
+        shutil.rmtree(d, ignore_errors=True)
+    print(f"\n{passed} passed, {failed} failed, {skipped} skipped in {time.time() - begin:.0f} s")
+    print("ALL PASSED" if not failed and not skipped else
+          "FAILED - do not release" if failed else "Passed, but something was skipped (see above)")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--child"]:
+        child(sys.argv[2])
+    main()

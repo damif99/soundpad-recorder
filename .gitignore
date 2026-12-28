@@ -9,3 +9,6 @@ updates/
 recorder_state.json
 __pycache__/
 *.pyc
+
+# old app versions used by run_tests.py
+old_exes/

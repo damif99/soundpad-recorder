@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.18"        # bump this before running make_update.py
+VERSION = "1.19"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -224,6 +224,7 @@ class ReplayBuffer:
         self.target_pid = None
         self.waiting = False                # "only" mode, app not running yet
         self.mute_until = 0.0               # drop audio until then (our own chime)
+        self.peak = (0.0, 0)                # (time, loudest sample) of the newest audio, for the meter
         self.pa = None
         self.stream = None
         self.dev_name = None
@@ -252,6 +253,9 @@ class ReplayBuffer:
         now = time.monotonic()
         if now < self.mute_until:            # our own "saved" chime: keep it out of future clips
             data = bytes(len(data))
+        if data:
+            x = np.frombuffer(data, dtype=np.int16)
+            self.peak = (now, max(int(x.max()), -int(x.min())))
         with self.lock:
             if self.manual is not None:
                 self.manual.append(data)
@@ -356,6 +360,13 @@ class ReplayBuffer:
         # someone else (the clip editor's player) keeps the old device list alive: wait for it
         return _pa_open <= (1 if self.pa else 0)
 
+    def level(self):
+        """How loud the PC is right now, 0..1 on a dB scale (0 = nothing playing)."""
+        t, peak = self.peak
+        if peak < 33 or time.monotonic() - t > 0.3:      # -60 dB / Windows stopped sending audio
+            return 0.0
+        return min(1.0, 1 + 20 * float(np.log10(peak / 32768)) / 60)
+
     @property
     def healthy(self):
         if self.proc:
@@ -390,7 +401,12 @@ class ReplayBuffer:
 class App:
     def __init__(self):
         self.st = load_state()
-        os.makedirs(self.st["save_dir"], exist_ok=True)
+        lost_dir = None
+        try:
+            os.makedirs(self.st["save_dir"], exist_ok=True)
+        except OSError:                          # e.g. the drive is unplugged: still open
+            lost_dir, self.st["save_dir"] = self.st["save_dir"], DEFAULTS["save_dir"]
+            os.makedirs(self.st["save_dir"], exist_ok=True)
         self.sp = Soundpad()
         self.ui_q = queue.Queue()
         self.hotkey_handles = []
@@ -425,6 +441,7 @@ class App:
         self.register_hotkeys()
         self.refresh_list()
         self.root.after(100, self.pump)
+        self.root.after(100, self.update_meter)
         self.root.after(500, self.check_soundpad)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.tray = None
@@ -443,6 +460,11 @@ class App:
             self.root.after(400, self.show_help)
         if os.environ.get("SPR_UPDATED"):
             self.set_status(f"Updated to v{VERSION} ✓", "green")
+        if lost_dir:
+            self.root.after(700, lambda: messagebox.showwarning(APP_NAME, (
+                f"Your clips folder can't be reached:\n{lost_dir}\n\n"
+                f"New clips go to this folder for now:\n{self.st['save_dir']}\n\n"
+                "If the drive is just unplugged, plug it back in and choose the folder again in Settings.")))
         self.root.after(900, self.announce_updates)
         threading.Thread(target=cleanup_stale_temp_dirs, daemon=True).start()
         self.root.after(20000, self.watch_runtime)
@@ -649,6 +671,9 @@ class App:
         m = tk.Menu(self.root, tearoff=0)
         m.add_command(label="Import audio files...", command=self.import_dialog)
         m.add_separator()
+        m.add_command(label="Back up everything...", command=self.backup_dialog)
+        m.add_command(label="Restore from backup...", command=self.restore_dialog)
+        m.add_separator()
         m.add_command(label="Check for updates online", command=lambda: self.check_online(silent=False))
         m.add_command(label="Install update from file...", command=self.install_update_dialog)
         m.add_separator()
@@ -806,6 +831,15 @@ class App:
         self.mid = mid
         self.listen_lbl = tk.Label(mid, textvariable=self.listen, fg=C["green"], bg=C["bg"])
         self.listen_lbl.pack(side="left")
+        px = self.root.winfo_fpixels("1i") / 96             # display scaling
+        self.meter_w, self.meter_h = int(110 * px), int(8 * px)
+        self.meter = tk.Canvas(mid, width=self.meter_w, height=self.meter_h, bg=C["panel"],
+                               highlightthickness=0, bd=0)
+        self.meter.pack(side="left", padx=(10, 6))
+        self.meter_bar = self.meter.create_rectangle(0, 0, 0, self.meter_h, fill=C["green"], width=0)
+        self.meter_txt = tk.Label(mid, fg=C["muted"], bg=C["bg"])
+        self.meter_txt.pack(side="left")
+        self.meter_val, self.meter_heard = 0.0, time.monotonic()
 
         keys = ttk.Frame(self.root, padding=(8, 6, 8, 0))
         keys.pack(fill="x")
@@ -1004,7 +1038,8 @@ class App:
                 secs = w.getnframes() / float(w.getframerate())
         except Exception:
             secs = -1.0
-        info = (secs, stt.st_ctime)          # ctime on Windows = when the file was created
+        # ctime on Windows = when the file was created; restored clips remember their real date
+        info = (secs, clip.get("added") or stt.st_ctime)
         self.meta[path] = (stt.st_mtime, info)
         return info
 
@@ -1099,6 +1134,8 @@ class App:
                     self.banner.pack_forget()
                     if self.restart_into_update(msg[1]):
                         return                  # app is closing
+                elif kind == "call":
+                    msg[1]()
                 elif kind == "import":
                     self.import_files(msg[1])
                 elif kind == "show":
@@ -1124,6 +1161,24 @@ class App:
                 self._auto_stop = True
                 self.audio_q.put(self._auto_stop_manual)
         self.root.after(100, self.pump)
+
+    def update_meter(self):
+        """Moves the sound meter (only while the window is on screen)."""
+        try:
+            if self.root.state() != "withdrawn":
+                now, buf = time.monotonic(), self.buffer
+                live = buf.level() if buf else 0.0
+                if live:
+                    self.meter_heard = now
+                self.meter_val = max(live, self.meter_val - 0.07)          # jumps up, falls smoothly
+                self.meter.coords(self.meter_bar, 0, 0, int(self.meter_w * self.meter_val), self.meter_h)
+                self.meter.itemconfig(self.meter_bar, fill=C["orange"] if self.meter_val > 0.98 else C["green"])
+                text = "nothing playing" if now - self.meter_heard > 3 else ""
+                if self.meter_txt.cget("text") != text:
+                    self.meter_txt.config(text=text)
+        except Exception as e:
+            print("meter:", e)
+        self.root.after(60, self.update_meter)
 
     def _auto_stop_manual(self):
         self._auto_stop = False
@@ -1784,7 +1839,114 @@ class App:
         if paths:
             self.import_files(list(paths))
 
+    def backup_dialog(self):
+        from tkinter import filedialog
+        if getattr(self, "_backup_busy", False):
+            return
+        out = filedialog.asksaveasfilename(
+            parent=self.root, title="Save the backup somewhere safe (another drive, USB stick, OneDrive...)",
+            initialfile=f"Soundpad Recorder backup {datetime.now():%Y-%m-%d}{BACKUP_EXT}",
+            defaultextension=BACKUP_EXT, filetypes=[("Soundpad Recorder backup", "*" + BACKUP_EXT)])
+        if out:
+            self.start_backup(out)
+
+    def start_backup(self, out):
+        self._backup_busy = True
+        self.set_status("Backing up...", "black")
+        st = json.loads(json.dumps(self.st))          # a snapshot, so new clips can't change it halfway
+
+        def work():
+            try:
+                done, missing = write_backup(st, out)
+                self.set_status(f"Backed up {done} clip{'s' if done != 1 else ''} + settings ✓", "green")
+                text = (f"Backup saved:\n{out}\n\n{done} clip{'s' if done != 1 else ''}, your hotkeys and settings "
+                        f"({os.path.getsize(out) / 1e6:.1f} MB).\n\nKeep it on another drive or in the cloud, so it "
+                        "survives if this one fails.")
+                if missing:
+                    text += (f"\n\n⚠ {len(missing)} not included, because the file can't be read:\n  "
+                             + "\n  ".join(missing[:8]))
+                self.ui_q.put(("info", text))
+            except Exception as e:
+                self.set_status("Backup failed", "orange")
+                self.ui_q.put(("error", f"The backup couldn't be saved:\n{e}"))
+            finally:
+                self._backup_busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def restore_dialog(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.root, title="Choose a Soundpad Recorder backup",
+                                          filetypes=[("Soundpad Recorder backup", "*" + BACKUP_EXT),
+                                                     ("All files", "*.*")])
+        if path:
+            self.ask_restore(path)
+
+    def ask_restore(self, path):
+        if getattr(self, "_backup_busy", False):
+            return
+        try:
+            info = read_backup_info(path)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"That backup can't be used:\n{e}")
+            return
+        n = len(info["clips"])
+        ans = messagebox.askyesnocancel(APP_NAME, (
+            f"Backup from {info.get('created', 'an unknown date')} with {n} clip{'s' if n != 1 else ''}.\n\n"
+            "Clips you already have are kept, and nothing is deleted.\n\n"
+            "Bring back the settings too (record keys, clip lengths, options)?\n\n"
+            "Yes = clips + settings\nNo = only the clips"))
+        if ans is not None:
+            self.start_restore(path, ans)
+
+    def start_restore(self, path, with_settings):
+        self._backup_busy = True
+        self.set_status("Restoring...", "black")
+
+        def work():
+            try:
+                try:
+                    r = restore_backup(self.st, path, with_settings)
+                finally:                          # keep whatever came back, even if it stopped halfway
+                    save_state(self.st)
+                    self.ui_q.put(("call", self.after_restore))
+                for f in r["files"]:
+                    try:
+                        self.sp.add(f)
+                    except Exception:
+                        break                     # Soundpad closed: each clip is added on its first play
+                bits = [f"{len(r['files'])} clip{'s' if len(r['files']) != 1 else ''} restored"]
+                if r["same"]:
+                    bits.append(f"{r['same']} already here")
+                self.set_status(", ".join(bits) + (" + settings" if with_settings else "") + " ✓", "green")
+                text = ",\n".join(bits) + (".\nYour settings are back too." if with_settings else ".")
+                if r["rekeyed"]:
+                    text += ("\n\nThese got a different hotkey, because theirs was in use:\n  "
+                             + "\n  ".join(r["rekeyed"][:8]))
+                if r["failed"]:
+                    text += "\n\n⚠ Couldn't be restored:\n  " + "\n  ".join(r["failed"][:8])
+                self.ui_q.put(("info", text))
+            except Exception as e:
+                self.set_status("Restore failed", "orange")
+                self.ui_q.put(("error", f"The backup couldn't be restored:\n{e}"))
+            finally:
+                self._backup_busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def after_restore(self):
+        if self.buffer:
+            self.buffer.keep = self.keep_seconds()
+        said, color = self.status.get(), self.status_lbl.cget("fg")
+        self.update_keys_label()                       # (this resets the status line)
+        self.status.set(said)
+        self.status_lbl.config(fg=color)
+        self.register_hotkeys()
+        self.refresh_list()
+
     def import_files(self, paths):
+        packs = [p for p in paths if p.lower().endswith(BACKUP_EXT)]
+        if packs:                          # a backup dropped onto the window
+            self.ask_restore(packs[0])
+            return
         files, skipped = [], []
         for p in paths:
             if os.path.isdir(p):           # a dropped folder: take the audio files inside it
@@ -2040,6 +2202,12 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.19": "• Live sound meter next to \"Listening\": it moves when the app can hear your PC,\n"
+            "   so you can see it's working before you need a clip\n"
+            "• More ▾ → Back up everything: all clips, hotkeys and settings in one file\n"
+            "• More ▾ → Restore from backup: brings them back, on this PC or a new one.\n"
+            "   It never deletes or overwrites clips you already have\n"
+            "• The app still opens if the drive with your clips folder is missing",
     "1.18": "• Fixed: after switching speakers / headset, the app kept recording the old one\n"
             "   (\"no PC audio in the buffer\"). It now follows Windows within a few seconds\n"
             "• New: Settings → What to record → Speaker to record. Leave it on Windows'\n"
@@ -2316,6 +2484,160 @@ def original_backup_path(path):
     import hashlib
     h = hashlib.sha1(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()[:10]
     return os.path.join(ORIG_DIR, f"{os.path.splitext(os.path.basename(path))[0]} [{h}].wav")
+
+
+# ------------------------------------------------------------- backup / restore
+# A backup is a zip: backup.json (settings + clip list) and the .wav files.
+BACKUP_EXT = ".sprbackup"
+BACKUP_FORMAT = 1
+# only settings that make sense on another PC; never folders, clips or "already seen" flags
+BACKUP_SETTINGS = [k for k in DEFAULTS if k not in ("save_dir", "clips", "seen_help")]
+
+
+def _sha1(f):
+    import hashlib
+    h = hashlib.sha1()
+    for block in iter(lambda: f.read(1 << 20), b""):
+        h.update(block)
+    return h.hexdigest()
+
+
+def write_backup(st, out):
+    """Save st's clips + settings into the file `out`. Returns (clips saved, [titles not readable])."""
+    import zipfile
+    tmp, done, missing = out + ".tmp", 0, []
+    clips = []
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+            for i, c in enumerate(st["clips"]):
+                try:
+                    with open(c["path"], "rb") as f:
+                        sha = _sha1(f)
+                    entry = {"title": c["title"], "hotkey": c.get("hotkey"), "fav": bool(c.get("fav")),
+                             "added": c.get("added") or os.stat(c["path"]).st_ctime,
+                             "sha1": sha, "file": f"clips/{i:04d}.wav"}
+                    z.write(c["path"], entry["file"])
+                except OSError:
+                    missing.append(c["title"])
+                    continue
+                orig = original_backup_path(c["path"])      # "Restore original" of an edited clip
+                if os.path.exists(orig):
+                    entry["original"] = f"originals/{i:04d}.wav"
+                    z.write(orig, entry["original"])
+                clips.append(entry)
+                done += 1
+            z.writestr("backup.json", json.dumps({
+                "app": "SoundpadRecorder", "format": BACKUP_FORMAT, "version": VERSION,
+                "created": f"{datetime.now():%d %b %Y %H:%M}", "clips": clips,
+                "settings": {k: st[k] for k in BACKUP_SETTINGS if k in st}}, indent=1))
+        with zipfile.ZipFile(tmp) as z:                     # read it back before calling it a backup
+            bad = z.testzip()
+            if bad:
+                raise OSError(f"{bad} was damaged while saving")
+        os.replace(tmp, out)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return done, missing
+
+
+def read_backup_info(path):
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            info = json.loads(z.read("backup.json").decode("utf-8"))
+    except (zipfile.BadZipFile, KeyError, ValueError):
+        raise ValueError("It isn't a Soundpad Recorder backup, or the file is damaged.")
+    if not isinstance(info, dict) or info.get("app") != "SoundpadRecorder" or not isinstance(info.get("clips"), list):
+        raise ValueError("It isn't a Soundpad Recorder backup.")
+    if info.get("format", 0) > BACKUP_FORMAT:
+        raise ValueError("It was made by a newer version of the app. Update this one first.")
+    return info
+
+
+def restore_backup(st, path, with_settings=True):
+    """Add a backup's clips (and settings) to st. Never deletes or overwrites a clip.
+    Returns {"files": [new paths], "same": n, "rekeyed": [...], "failed": [...]}."""
+    import zipfile
+    info = read_backup_info(path)
+    res = {"files": [], "same": 0, "rekeyed": [], "failed": []}
+    base = [k for k, _ in App.BASE_KEYS]
+    if with_settings:
+        got = info.get("settings") or {}
+        for k in BACKUP_SETTINGS:
+            if k in got and type(got[k]) is type(DEFAULTS[k]):
+                st[k] = got[k]
+            elif k in base and k in got and got[k] is None:
+                st[k] = got[k]
+        for c in st["clips"]:                       # a record key wins over a clip hotkey, as in Settings
+            if c.get("hotkey") and c["hotkey"] in [st[k] for k in base]:
+                c["hotkey"] = None
+    os.makedirs(st["save_dir"], exist_ok=True)
+    os.makedirs(ORIG_DIR, exist_ok=True)
+
+    here, lost = {}, {}                             # sha1 -> clip we have; title -> clip whose file is gone
+    for c in st["clips"]:
+        try:
+            with open(c["path"], "rb") as f:
+                here[_sha1(f)] = c
+        except OSError:
+            lost.setdefault(c["title"], c)
+
+    def extract(z, name, dest):
+        tmp = dest + ".tmp"
+        try:
+            with z.open(name) as src, open(tmp, "wb") as f:
+                shutil.copyfileobj(src, f)          # zipfile checks the CRC while reading
+            with wave.open(tmp, "rb") as w:
+                w.getnframes()
+            os.replace(tmp, dest)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+    wanted = {e.get("hotkey") for e in info["clips"] if isinstance(e, dict)}
+    with zipfile.ZipFile(path) as z:
+        for e in info["clips"]:
+            title = str(e.get("title") or "Clip") if isinstance(e, dict) else "?"
+            try:
+                if e.get("sha1") in here:
+                    res["same"] += 1
+                    continue
+                dest = unique_clip_path(st["save_dir"], clean_title(title) or "Clip")
+                extract(z, e["file"], dest)
+                if e.get("original"):
+                    try:
+                        extract(z, e["original"], original_backup_path(dest))
+                    except Exception as err:
+                        print("original:", err)
+                res["files"].append(dest)
+                old = lost.pop(title, None)
+                if old:                             # still in the list, only its file was gone
+                    old["path"] = dest
+                    if isinstance(e.get("added"), (int, float)):
+                        old["added"] = e["added"]
+                    here[e.get("sha1")] = old
+                    continue
+                key = e.get("hotkey") or None
+                used = {c.get("hotkey") for c in st["clips"]} | {st[k] for k in base}
+                if key and key in used:
+                    # a free one, but not one that another clip in the backup is about to get back
+                    key = next((k for k in st["hotkey_pool"] if k not in used and k not in wanted), None)
+                    res["rekeyed"].append(f"{title}: {keyname(key) if key else 'no hotkey'}")
+                clip = {"path": dest, "title": title, "hotkey": key}
+                if e.get("fav"):
+                    clip["fav"] = True
+                if isinstance(e.get("added"), (int, float)):
+                    clip["added"] = e["added"]
+                st["clips"].append(clip)
+                here[e.get("sha1")] = clip
+            except OSError as err:
+                if getattr(err, "errno", None) == 28:
+                    raise OSError("The disk is full.")
+                res["failed"].append(f"{title}: {err}")
+            except Exception as err:
+                res["failed"].append(f"{title}: {err}")
+    return res
 
 
 def read_wav16(path):
