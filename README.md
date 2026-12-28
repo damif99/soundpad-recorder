@@ -51,7 +51,7 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 
 **Rename:** right-click → *Rename…* (or **F2**). Renames the file too and updates Soundpad.
 **Search:** type in the box above the list (**Ctrl+F**, Esc clears).
-**Import sound files:** drag mp3 / wav / m4a / flac / wma files (or a folder) onto the window, or click **Import audio…**. They get a hotkey like any clip. (.ogg needs Microsoft's free *Web Media Extensions*.)
+**Drag & drop:** drag mp3 / wav / m4a / flac / wma files (or a folder) onto the window, or click **Import audio…**. They get a hotkey like any clip. (.ogg needs Microsoft's free *Web Media Extensions*.)
 
 **What to record** (Settings): *Everything you hear* (default), *Only this app* (e.g. just a game or `chrome.exe`), or *Everything except this app* (e.g. leave `Discord.exe` voices out of your clips). Needs Windows 10 (2004) or newer.
 
@@ -64,6 +64,12 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 **Delete** moves the .wav to the Recycle Bin. To get one back: restore it from the Recycle Bin, then drag it onto the app.
 
 **Sound meter:** the bar next to *Listening* moves when the app can hear your PC. If it stays at *nothing playing* while you hear sound, check *Settings → Speaker to record*.
+
+**Volume per clip:** double-click a clip's *Volume* (or right-click → *Volume…*, also for several clips at once). The clip can't be turned up so far that it distorts, and *Back to 100%* always gives the exact original.
+
+**Tags:** right-click → *Tags* → *New tag…*. Once a clip has a tag, a filter appears next to the search box (All, ★ Favorites, each tag, No tag). Search finds tags too.
+
+**Share with friends:** select clips → right-click → *Share with friends…* makes one `.sprclips` file. Your friend drags it onto their app (v1.20 or newer) and the clips get free hotkeys. It only holds the sounds, names and tags. For friends without the app, send the `.wav` (*Show in folder*).
 
 **Backup:** *More ▾ → Back up everything…* saves all your clips, hotkeys and settings in one `.sprbackup` file. Keep it on another drive or in the cloud. *More ▾ → Restore from backup…* (or drag the file onto the window) brings them back on this PC or a new one. It never deletes or overwrites clips you already have. Sounds you added to Soundpad yourself aren't included.
 

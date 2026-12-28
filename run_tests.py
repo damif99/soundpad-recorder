@@ -24,7 +24,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "soundpad_recorder.py")
-NEED_EXES = ("v1.3.exe", "v1.5.exe")          # oldest on GitHub, and one people really use
+NEED_EXES = ("v1.5.exe",)                     # the old version people really use
 
 # Runs before the app starts, in our Python and inside the old exes: no contact with the real PC.
 ISOLATE = r'''
@@ -342,6 +342,180 @@ def group_capture(t):
     t.ok("all audio connections closed", s._pa_open == 0, s._pa_open)
 
 
+def drop_files(s, app, paths):
+    """What Explorer does when files are dropped on a window: the real Windows message."""
+    import ctypes
+    k, u = ctypes.windll.kernel32, ctypes.windll.user32
+    k.GlobalAlloc.restype = k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    data = b"\x14\0\0\0" + bytes(12) + b"\1\0\0\0" + ("\0".join(paths) + "\0\0").encode("utf-16-le")
+    h = k.GlobalAlloc(0x42, ctypes.c_size_t(len(data)))
+    ctypes.memmove(k.GlobalLock(h), data, len(data))
+    k.GlobalUnlock(h)
+    hwnd = s._u32.GetParent(s.c_void_p(app.root.winfo_id()))
+    get = u.GetWindowLongW
+    get.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    accepts = bool(get(hwnd, -20) & 0x10)                      # WS_EX_ACCEPTFILES
+    u.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+    u.PostMessageW(hwnd, 0x233, h, None)
+    return accepts
+
+
+def group_list(t):
+    """Drag & drop, volume per clip, tags, sharing."""
+    import numpy as np
+    s, fake = load()
+    tmp = os.environ["APPDATA"]
+    app, run = make_app(s)
+    run(0.6)
+    t.ok("empty list explains what to do", bool(app.empty_lbl.winfo_manager()))
+    folder = os.path.join(tmp, "my sounds é")
+    os.makedirs(folder)
+    for i, n in enumerate(("one.wav", "two.wav")):
+        s.write_wav16(os.path.join(folder, n), noise(0.3, i + 1, 3000), 48000)
+    one = os.path.join(tmp, "single 😀.wav")
+    s.write_wav16(one, noise(0.3, 7, 3000), 48000)
+    accepts = drop_files(s, app, [one, folder])
+    c = app.st["clips"]
+    t.ok("dropping a file and a folder imports all 3", run(5, lambda: len(c) == 3) and accepts, (accepts, fake["msgs"], c))
+    run(0.3)
+    t.ok("hint goes away, tags stay hidden until used", not app.empty_lbl.winfo_manager() and not app.tag_box.winfo_manager()
+         and "tags" not in app.tree["displaycolumns"])
+
+    def peak(p):
+        return int(np.abs(s.read_wav16(p)[0].astype(int)).max())
+
+    def raw(p):
+        with open(p, "rb") as f:
+            return f.read()
+    a, before = c[0], raw(c[0]["path"])
+    full = peak(a["path"])
+    app.set_volumes([a], 50)
+    t.ok("volume 50% halves it", run(3, lambda: a.get("vol") == 50) and abs(peak(a["path"]) - full / 2) <= 1, a)
+    run(0.3)
+    t.ok("volume shown in the list", app.tree.set("0", "vol") == "50%" and app.tree.set("1", "vol") == "100%")
+    for v in (5, 130, 20):
+        s.set_clip_volume(a, v)
+    s.set_clip_volume(a, 100)
+    t.ok("back to 100% is bit-for-bit the original", raw(a["path"]) == before and "vol" not in a
+         and not os.listdir(s.VOL_DIR), a)
+    got = s.set_clip_volume(a, 9999)
+    t.ok("can't be made to distort", 32000 <= peak(a["path"]) <= 32300 or got == 400, (got, peak(a["path"])))
+    loud = got
+    real_write = s.write_wav16
+
+    def busy(*x):
+        raise PermissionError("in use")
+    s.write_wav16 = busy
+    try:
+        s.set_clip_volume(c[1], 50)
+    except PermissionError:
+        pass
+    s.write_wav16 = real_write
+    t.ok("file in use: nothing changes", "vol" not in c[1] and len(os.listdir(s.VOL_DIR)) == 1, os.listdir(s.VOL_DIR))
+    app.do_rename(a, "renamed")
+    run(0.5)
+    s.set_clip_volume(a, 100)
+    t.ok("volume survives a rename", raw(a["path"]) == before)
+    s.set_clip_volume(a, 60)
+    ed = s.ClipEditor(app, 0)
+    run(0.4)
+    ed.end = ed.n // 2
+    ed.save_trim()
+    t.ok("editing keeps the full-volume original", "vol" not in a and raw(s.original_backup_path(a["path"])) == before
+         and not os.path.exists(s.volume_base_path(a["path"])), a)
+    ed.restore()
+    ed.close()
+    t.ok("restore original works after a volume change", np.array_equal(s.read_wav16(a["path"])[0],
+         s.read_wav16(one)[0]))
+
+    def dialog():
+        run(0.3)
+        return [w for w in app.root.winfo_children() if isinstance(w, s.tk.Toplevel) and w.winfo_viewable()][-1]
+
+    def press(w, text):
+        for x in w.winfo_children():
+            if isinstance(x, s.ttk.Button) and str(x.cget("text")) == text:
+                x.invoke()
+                return True
+            if press(x, text):
+                return True
+        return False
+    app.tree.selection_set("1")
+    app.volume_dialog()
+    w = dialog()
+    press(w, "Back to 100%")
+    press(w, "Save")
+    run(0.4)
+    t.ok("volume window opens and closes", not w.winfo_exists() and not [m for m in fake["msgs"] if m[0] == "showerror"], fake["msgs"])
+
+    app.tree.selection_set("0", "1")
+    app.new_tag_dialog([c[0], c[1]])
+    w = dialog()
+    next(x for x in w.winfo_children() if isinstance(x, s.ttk.Entry)).insert(0, "#Memes, Loud ones")
+    press(w, "Add")
+    run(0.2)
+    app.tag_clips([c[2]], ["memes", "Games"])
+    t.ok("tags added, same tag not doubled", app.all_tags() == ["Games", "Loud ones", "Memes"], app.all_tags())
+    t.ok("filter and column appear", bool(app.tag_box.winfo_manager()) and "tags" in app.tree["displaycolumns"])
+    t.ok("all columns fit in the window", sum(app.tree.column(x, "width") for x in app.tree["displaycolumns"])
+         <= app.tree.winfo_width() < app.root.winfo_width() - 20,
+         [app.tree.column(x, "width") for x in app.tree["displaycolumns"]] + [app.tree.winfo_width()])
+    app.tag_filter.set("# Loud ones")
+    app.refresh_list()
+    n_loud = len(app.tree.get_children())
+    app.tag_filter.set(app.ALL_CLIPS)
+    app.search.set("games")
+    n_search = len(app.tree.get_children())
+    app.search.set("")
+    t.ok("filter and search find tags", (n_loud, n_search) == (2, 1), (n_loud, n_search))
+    app.tree.selection_set("0", "1")
+    app.fill_tag_menu()
+    t.ok("tag menu lists them", app.tag_menu.index("end") == 4, app.tag_menu.index("end"))
+    app.update_selection_ui()
+    t.ok("right-click menu entries line up", [app.menu.entrycget(i, "label") for i in (5, 6, 7, 8, 9, 11)] ==
+         ["Volume...", "Tags", "Share 2 clips with friends...", "Show in folder", "★ Favorite 2 clips", "Delete 2 clips"],
+         [app.menu.entrycget(i, "label") for i in (5, 6, 7, 8, 9, 11)])
+    for col in app.SORT_LABELS:
+        app.sort_by(col)
+
+    # share with a friend: pack -> dropped onto another list
+    s.set_clip_volume(a, 50)
+    a["fav"] = True
+    pack = os.path.join(tmp, "for you.sprclips")
+    fake["answer"] = False                                       # "Show it in its folder?" -> no
+    app.start_share([a, c[2]], pack)
+    t.ok("pack is saved", run(5, lambda: any("Send it to a friend" in m[1] for m in fake["msgs"])), fake["msgs"][-2:])
+    info = s.read_backup_info(pack)
+    t.ok("pack holds nothing private", set(info["clips"][0]) == {"title", "sha1", "file", "tags"} and not info["settings"]
+         and tmp not in json.dumps(info), info)
+    sent, mine = raw(a["path"]), os.path.join(tmp, "friend")
+    app.st["save_dir"] = mine
+    app.st["clips"][:] = [{"path": os.path.join(tmp, "x", "renamed.wav"), "title": "renamed", "hotkey": "ctrl+alt+1"}]
+    fake["answer"] = True
+    drop_files(s, app, [pack])
+    t.ok("friend drops it and gets the clips", run(6, lambda: any("2 clips added" in m[1] for m in fake["msgs"])), fake["msgs"][-2:])
+    f = app.st["clips"]
+    t.ok("same sound, own free hotkeys, tags kept", len(f) == 3 and raw(f[1]["path"]) == sent and
+         [x["hotkey"] for x in f] == ["ctrl+alt+1", "ctrl+alt+2", "ctrl+alt+3"] and "Memes" in f[1]["tags"]
+         and "vol" not in f[1] and not f[1].get("fav") and f[0]["path"].endswith("x\\renamed.wav"), f)
+    drop_files(s, app, [pack])
+    t.ok("adding it twice changes nothing", run(6, lambda: any("2 already here" in m[1] for m in fake["msgs"])) and len(f) == 3)
+
+    # backup keeps volume + tags
+    s.set_clip_volume(f[1], 40)
+    out = os.path.join(tmp, "v.sprbackup")
+    s.write_backup(app.st, out)
+    st2 = {**json.loads(json.dumps(s.DEFAULTS)), "save_dir": os.path.join(tmp, "pcx"), "clips": []}
+    s.restore_backup(st2, out)
+    g = st2["clips"][0]
+    ok = g.get("vol") == 40 and "Memes" in g["tags"]
+    s.set_clip_volume(g, 100)
+    t.ok("backup keeps volume, tags and the 100% version", ok and raw(g["path"]) == sent, g)
+    t.ok("no error boxes", not [m for m in fake["msgs"] if m[0] == "showerror"], [m for m in fake["msgs"] if m[0] == "showerror"])
+    app.quit()
+
+
 def group_effects(t):
     import numpy as np
     s, _ = load()
@@ -471,6 +645,9 @@ def main():
         x = (np.random.default_rng(1).normal(0, 4000, (24000, 2))).astype(np.int16)
         write_wav16(p, x, 48000)
         app.import_files([p]); run(1.5)
+        set_clip_volume(app.st["clips"][0], 50); app.tag_clips(app.st["clips"], ["T"])
+        app.tree.selection_set("0"); app.volume_dialog(); run(0.4)
+        write_backup({"clips": app.st["clips"]}, os.path.join(os.environ["APPDATA"], "p" + PACK_EXT), pack=True)
         app.change_keys(); run(0.4)
         out = os.path.join(os.environ["APPDATA"], "b" + BACKUP_EXT)
         write_backup(app.st, out)

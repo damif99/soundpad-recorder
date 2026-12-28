@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.19"        # bump this before running make_update.py
+VERSION = "1.20"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -752,7 +752,9 @@ class App:
             f"  {keyname(s['stop_all_key'])}  =  stop whatever Soundpad is playing\n\n"
             "Right-click a clip to play, edit (trim / volume / fades), rename, change its hotkey or delete it. "
             "Shift/Ctrl+click (or Ctrl+A) to select several and delete them at once.\n\n"
-            "Got sound files already? Drag them onto the window (or Import audio...).\n"
+            "Got sound files already? Drag them (or a folder) onto the window.\n"
+            "Right-click also has Volume, Tags, and Share with friends: that makes one file "
+            "your friend drags onto their app.\n"
             "Closing the window keeps the app in the tray so hotkeys still work.\n\n"
             "Want a desktop shortcut? More ▾ → Create desktop shortcut.\n\n"
             "Each saved clip is added to Soundpad automatically and gets its own "
@@ -863,9 +865,13 @@ class App:
         self.count_lbl = ttk.Label(find, foreground=C["muted"])
         self.count_lbl.pack(side="left")
         ttk.Button(find, text="Import audio...", command=self.import_dialog).pack(side="right")
+        ttk.Label(find, foreground=C["muted"], text="Drag audio files here, or").pack(side="right", padx=(0, 6))
+        self.tag_filter = tk.StringVar(value=self.ALL_CLIPS)          # shown once a clip has a tag
+        self.tag_box = ttk.Combobox(find, textvariable=self.tag_filter, state="readonly", width=16)
+        self.tag_box.bind("<<ComboboxSelected>>", lambda e: (self.refresh_list(), self.tag_box.selection_clear()))
         self.root.bind("<Control-f>", lambda e: (self.search_entry.focus_set(), "break")[1])
 
-        cols = ("fav", "title", "length", "date", "hotkey")
+        cols = ("fav", "title", "length", "date", "vol", "hotkey", "tags")
         list_fr = ttk.Frame(self.root)
         list_fr.pack(fill="both", expand=True, padx=8, pady=8)
         self.tree = ttk.Treeview(list_fr, columns=cols, show="headings", height=10, selectmode="extended")
@@ -880,7 +886,10 @@ class App:
         self.tree.column("length", width=fit("⚠ 10.0 s"), minwidth=fit("10.0 s"), stretch=False, anchor="center")
         self.tree.column("date", width=fit("Yesterday 00:00"), minwidth=fit("00 Mmm 00:00"), stretch=False,
                          anchor="center")
+        self.tree.column("vol", width=fit("Volume ▼"), minwidth=fit("100%"), stretch=False, anchor="center")
         self.tree.column("hotkey", width=fit("ctrl+alt+0  ⚠ Soundpad"), anchor="center")
+        self.tree.column("tags", width=fit("x" * 14), anchor="w")
+        self.col_widths = {c: self.tree.column(c, "width") for c in cols}
         self.tree.tag_configure("fav", foreground=C["banner_fg"])
         self.update_headings()
 
@@ -893,8 +902,11 @@ class App:
         self.tree.bind("<Button-1>", star_click)
         sb = ttk.Scrollbar(list_fr, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")               # first, so wide columns can't push it out
         self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        self.empty_lbl = tk.Label(self.tree, bg=C["panel"], fg=C["muted"], justify="center", font=("Segoe UI", 11),
+                                  text="No clips yet\n\nPress a record key while something is playing,\n"
+                                       "or drag audio files (or a folder) here")
         self.tree.bind("<Double-1>", self.on_double_click)
         self.tree.bind("<Delete>", lambda e: self.delete_selected())
         self.tree.bind("<F2>", lambda e: self.rename_selected())
@@ -907,6 +919,10 @@ class App:
         self.menu.add_command(label="Rename...   F2", command=self.rename_selected)
         self.menu.add_command(label="Set hotkey...", command=self.rebind_selected)
         self.menu.add_command(label="Clear hotkey", command=self.clear_selected)
+        self.menu.add_command(label="Volume...", command=self.volume_dialog)
+        self.tag_menu = tk.Menu(self.menu, tearoff=0, postcommand=self.fill_tag_menu)
+        self.menu.add_cascade(label="Tags", menu=self.tag_menu)
+        self.menu.add_command(label="Share with friends...", command=self.share_dialog)
         self.menu.add_command(label="Show in folder", command=self.reveal_selected)
         self.menu.add_command(label="★ Favorite", command=lambda: self.toggle_favorite(self.selected_all()))
         self.menu.add_separator()
@@ -943,7 +959,10 @@ class App:
         row = self.tree.identify_row(e.y)
         if self.tree.identify_region(e.x, e.y) == "cell" and row and self.tree.identify_column(e.x) != "#1":
             self.tree.selection_set(row)
-            self.play_selected()
+            if self.tree.identify_column(e.x) == "#5":
+                self.volume_dialog()
+            else:
+                self.play_selected()
         return "break"
 
     def update_selection_ui(self):
@@ -956,25 +975,26 @@ class App:
         deletable = n - favs
         self.del_btn.config(text=f"Delete {deletable}" if n > 1 else "Delete",
                             state="normal" if deletable or not n else "disabled")
-        # menu positions: 0 Play, 1 Edit, 2 Rename, 3 Set hotkey, 4 Clear hotkey, 5 Show in folder,
-        #                 6 Favorite, 7 ---, 8 Delete
+        # menu positions: 0 Play, 1 Edit, 2 Rename, 3 Set hotkey, 4 Clear hotkey, 5 Volume, 6 Tags, 7 Share,
+        #                 8 Show in folder, 9 Favorite, 10 ---, 11 Delete
         for i in (0, 1, 2, 3):
             self.menu.entryconfig(i, state=single)
         self.menu.entryconfig(4, label=f"Clear {n} hotkeys" if n > 1 else "Clear hotkey")
         all_fav = n and favs == n
-        self.menu.entryconfig(6, label=("☆ Unfavorite" if all_fav else "★ Favorite")
+        self.menu.entryconfig(7, label=f"Share {n} clips with friends..." if n > 1 else "Share with friends...")
+        self.menu.entryconfig(9, label=("☆ Unfavorite" if all_fav else "★ Favorite")
                               + (f" {n} clips" if n > 1 else ""))
         if deletable:
-            self.menu.entryconfig(8, state="normal",
+            self.menu.entryconfig(11, state="normal",
                                   label=f"Delete {deletable} clips" if deletable > 1 else "Delete")
         else:
-            self.menu.entryconfig(8, state="disabled", label="Delete (favorites are protected)")
+            self.menu.entryconfig(11, state="disabled", label="Delete (favorites are protected)")
         if n > 1:
             txt = f"{n} selected" + (f" - {favs} favorite{'s' if favs > 1 else ''} won't be deleted" if favs else "")
         elif favs:
             txt = "★ Favorite - unfavorite it to delete"
         else:
-            txt = "Tip: right-click a clip for more · drag sound files here to import"
+            txt = "Tip: right-click a clip for volume, tags, sharing and more"
         self.sel_lbl.config(text=txt)
 
     # --------------------------------------------------------- favorites
@@ -989,8 +1009,240 @@ class App:
         self.refresh_list(keep_selection=True)
         self.update_selection_ui()
 
+    # ------------------------------------------------------ volume per clip
+    def volume_dialog(self):
+        clips = [self.st["clips"][i] for i in self.selected_all()]
+        if not clips:
+            return
+        audio = rate = None
+        top = 200
+        if len(clips) == 1:
+            try:
+                audio, rate = read_wav16(volume_source(clips[0]["path"]))
+                top = max_volume(audio)
+            except Exception as e:
+                messagebox.showerror("Volume", f"Couldn't open this clip:\n{e}")
+                return
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title("Volume")
+        win.resizable(False, False)
+        win.transient(self.root)
+        name = clips[0]["title"] if len(clips) == 1 else f"{len(clips)} clips"
+        ttk.Label(win, text=name if len(name) < 60 else name[:57] + "...").pack(anchor="w", padx=12, pady=(12, 6))
+        row = ttk.Frame(win)
+        row.pack(fill="x", padx=12)
+        now = {c.get("vol", 100) for c in clips}
+        vol = tk.DoubleVar(value=min(top, now.pop() if len(now) == 1 else 100))
+        pct = ttk.Label(row, width=6, anchor="e")
+        show = lambda *a: pct.config(text=f"{round(vol.get())}%")
+        ttk.Scale(row, from_=5, to=top, variable=vol, length=320, command=show).pack(side="left")
+        pct.pack(side="left", padx=(8, 0))
+        show()
+        ttk.Label(win, foreground=C["muted"], justify="left", text=(
+            f"100% = as recorded. This clip can go up to {top}% without distorting." if audio is not None else
+            "100% = as recorded. Each clip stops at the loudest it can go without distorting.")
+                  ).pack(anchor="w", padx=12, pady=(6, 0))
+        player = None
+        if audio is not None:
+            player = EditorPlayer(audio, rate)
+            player.fx = lambda block, first: np.clip(block * (level[0] / 100), -32768, 32767).astype(np.int16)
+        level = [vol.get()]                         # plain number for the player's thread
+        vol.trace_add("write", lambda *a: level.__setitem__(0, vol.get()))
+
+        def close():
+            if player:
+                player.close()
+            win.destroy()
+
+        def save():
+            v = round(vol.get())
+            close()
+            self.set_volumes(clips, v)
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=12, pady=12)
+        if player:
+            ttk.Button(btns, text="▶ Listen", command=lambda: player.stop() if player.playing
+                       else player.play(0, len(audio))).pack(side="left")
+        ttk.Button(btns, text="Back to 100%", command=lambda: (vol.set(100), show())).pack(side="left", padx=6)
+        ttk.Button(btns, text="Cancel", command=close).pack(side="right")
+        ttk.Button(btns, text="Save", style="Accent.TButton", command=save).pack(side="right", padx=6)
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda e: close())
+        win.bind("<Return>", lambda e: save())
+        dark_titlebar(win)
+        win.geometry(f"+{self.root.winfo_rootx() + 60}+{self.root.winfo_rooty() + 120}")
+        win.deiconify()
+        win.focus_set()
+
+    def set_volumes(self, clips, pct):
+        """Change the volume of clips in the background (long clips take a moment)."""
+        def work():
+            failed, got = [], pct
+            for c in clips:
+                try:
+                    got = set_clip_volume(c, pct)
+                except Exception as e:
+                    failed.append(f"{c['title']}: {e}")
+            save_state(self.st)
+            self.ui_q.put(("call", lambda: self.refresh_list(keep_selection=True)))
+            if failed:
+                self.set_status("Some volumes couldn't be changed", "orange")
+                self.ui_q.put(("error", "Couldn't change the volume of:\n\n" + "\n".join(failed[:8])))
+            else:
+                what = f"{clips[0]['title']}: {got}%" if len(clips) == 1 else f"{len(clips)} clips: {pct}%"
+                self.set_status(f"Volume of {what}", "green")
+        threading.Thread(target=work, daemon=True).start()
+
+    # --------------------------------------------------------------- tags
+    ALL_CLIPS, FAVORITES, NO_TAG = "All clips", "★ Favorites", "No tag"
+
+    def all_tags(self):
+        return sorted({t for c in self.st["clips"] for t in c.get("tags") or []}, key=str.lower)
+
+    def in_filter(self, clip, only):
+        if only == self.FAVORITES:
+            return bool(clip.get("fav"))
+        if only == self.NO_TAG:
+            return not clip.get("tags")
+        return only[2:] in (clip.get("tags") or [])          # "# Memes"
+
+    def update_tag_filter(self):
+        """The filter box and Tags column only exist while some clip has a tag."""
+        tags = self.all_tags()
+        values = [self.ALL_CLIPS, self.FAVORITES, *(f"# {t}" for t in tags), self.NO_TAG]
+        if self.tag_filter.get() not in (values if tags else [self.ALL_CLIPS]):
+            self.tag_filter.set(self.ALL_CLIPS)
+        self.tag_box.config(values=values)
+        if bool(tags) != bool(self.tag_box.winfo_manager()):
+            if tags:
+                self.tag_box.pack(side="left", padx=(0, 6), before=self.count_lbl)
+            else:
+                self.tag_box.pack_forget()
+        want = [c for c in self.tree["columns"] if tags or c != "tags"]
+        if list(self.tree["displaycolumns"]) != want:
+            self.tree["displaycolumns"] = want
+            spare = self.tree.winfo_width() - 4 - sum(self.col_widths[c] for c in want)
+            for c in want:                          # share the width out again, so every column fits
+                self.tree.column(c, width=self.col_widths[c] + (max(spare, 0) // 2 if c in ("title", "hotkey") else 0))
+
+    def fill_tag_menu(self):
+        m = self.tag_menu
+        m.delete(0, "end")
+        clips = [self.st["clips"][i] for i in self.selected_all()]
+        self._tag_vars = []                                  # keep them alive while the menu is open
+        for t in self.all_tags():
+            on = bool(clips) and all(t in (c.get("tags") or []) for c in clips)
+            v = tk.BooleanVar(value=on)
+            self._tag_vars.append(v)
+            m.add_checkbutton(label=t, variable=v, selectcolor=C["fg"],
+                              command=lambda t=t, on=on: self.tag_clips(clips, [t], not on))
+        if self._tag_vars:
+            m.add_separator()
+        m.add_command(label="New tag...", command=lambda: self.new_tag_dialog(clips))
+
+    def tag_clips(self, clips, tags, on=True):
+        known = {t.lower(): t for t in self.all_tags()}      # "memes" joins an existing "Memes"
+        tags = [known.get(t.lower(), t) for t in clean_tags(tags)]
+        for c in clips:
+            have = [t for t in c.get("tags") or [] if t not in tags]
+            c["tags"] = sorted(have + (tags if on else []), key=str.lower)
+            if not c["tags"]:
+                del c["tags"]
+        save_state(self.st)
+        self.refresh_list(keep_selection=True)
+
+    def new_tag_dialog(self, clips):
+        if not clips:
+            return
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title("New tag")
+        win.resizable(False, False)
+        win.transient(self.root)
+        ttk.Label(win, text="Tag name (commas for several):").pack(anchor="w", padx=12, pady=(12, 4))
+        name = tk.StringVar()
+        ent = ttk.Entry(win, textvariable=name, width=36)
+        ent.pack(padx=12)
+        row = ttk.Frame(win)
+        row.pack(fill="x", padx=12, pady=12)
+
+        def ok(e=None):
+            tags = name.get().split(",")
+            win.destroy()
+            self.tag_clips(clips, tags)
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(row, text="Add", style="Accent.TButton", command=ok).pack(side="right", padx=6)
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", lambda e: win.destroy())
+        dark_titlebar(win)
+        win.deiconify()
+        ent.focus_set()
+
+    # ------------------------------------------------------------ sharing
+    def share_dialog(self):
+        clips = [self.st["clips"][i] for i in self.selected_all()]
+        if not clips:
+            return
+        from tkinter import filedialog
+        name = clean_title(clips[0]["title"]) if len(clips) == 1 else f"{len(clips)} clips"
+        out = filedialog.asksaveasfilename(
+            parent=self.root, title="Save the clip pack", initialfile=(name or "Clips") + PACK_EXT,
+            defaultextension=PACK_EXT, filetypes=[("Clip pack", "*" + PACK_EXT)])
+        if out:
+            self.start_share(clips, out)
+
+    def start_share(self, clips, out):
+        clips = json.loads(json.dumps(clips))
+        self.set_status("Making the clip pack...", "black")
+
+        def work():
+            try:
+                done, missing = write_backup({"clips": clips}, out, pack=True)
+                if not done:
+                    os.remove(out)
+                    raise OSError("none of the clip files can be read")
+            except Exception as e:
+                self.set_status("Couldn't make the clip pack", "orange")
+                self.ui_q.put(("error", f"The clip pack couldn't be saved:\n{e}"))
+                return
+            self.set_status(f"Clip pack saved ({done} clip{'s' if done != 1 else ''}) ✓", "green")
+            self.ui_q.put(("call", lambda: self.pack_done(out, done, missing)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def pack_done(self, out, done, missing):
+        text = (f"{os.path.basename(out)} has {done} clip{'s' if done != 1 else ''} "
+                f"({os.path.getsize(out) / 1e6:.1f} MB).\n\nSend it to a friend (e.g. on Discord). They drag it onto "
+                "their Soundpad Recorder, v1.20 or newer.")
+        if missing:
+            text += "\n\n⚠ Left out, because the file can't be read:\n  " + "\n  ".join(missing[:8])
+        if messagebox.askyesno("Share with friends", text + "\n\nShow it in its folder?"):
+            subprocess.Popen(f'explorer /select,"{os.path.normpath(out)}"')
+
+    def ask_packs(self, paths):
+        """Clip packs from friends: say what's inside, then add the clips."""
+        if getattr(self, "_backup_busy", False):
+            return
+        good, names = [], []
+        for p in paths:
+            try:
+                info = read_backup_info(p)
+                names += [str(e.get("title")) for e in info["clips"] if isinstance(e, dict)]
+                good.append(p)
+            except Exception as e:
+                messagebox.showerror(APP_NAME, f"{os.path.basename(p)} can't be used:\n{e}")
+        if not good or not names:
+            return
+        if messagebox.askyesno("Clips from a friend", (
+                f"Add {len(names)} clip{'s' if len(names) != 1 else ''}?\n\n"
+                + "\n".join(f"  • {n[:60]}" for n in names[:10])
+                + (f"\n  ...and {len(names) - 10} more" if len(names) > 10 else "")
+                + "\n\nEach gets a free hotkey, like any new clip.")):
+            self.start_restore(good, False)
+
     # ------------------------------------------------------------ sorting
-    SORT_LABELS = {"fav": "★", "title": "Recorded clip", "length": "Length", "date": "Added", "hotkey": "Hotkey"}
+    SORT_LABELS = {"fav": "★", "title": "Recorded clip", "length": "Length", "date": "Added", "vol": "Volume",
+                   "hotkey": "Hotkey", "tags": "Tags"}
 
     def sort_by(self, col):
         if self.st.get("sort_col") == col:
@@ -1019,6 +1271,10 @@ class App:
             return lambda c: not c.get("fav")
         if col == "length":
             return lambda c: self.clip_info(c)[0]
+        if col == "vol":
+            return lambda c: c.get("vol", 100)
+        if col == "tags":
+            return lambda c: (not c.get("tags"), ", ".join(c.get("tags") or []).lower())
         if col == "date":  # ▲ = oldest first, ▼ = newest first
             return lambda c: self.clip_info(c)[1]
         return None
@@ -1064,12 +1320,19 @@ class App:
         self.tree.delete(*self.tree.get_children())
         order = list(range(len(self.st["clips"])))
         words = self.search.get().lower().split() if hasattr(self, "search") else []
-        if words:            # every typed word must appear in the name or hotkey
+        self.update_tag_filter()
+        only = self.tag_filter.get()
+        if only != self.ALL_CLIPS:
+            order = [i for i in order if self.in_filter(self.st["clips"][i], only)]
+        if words:            # every typed word must appear in the name, hotkey or tags
             order = [i for i in order
-                     if all(w in f"{self.st['clips'][i]['title']} {self.st['clips'][i].get('hotkey') or ''}".lower()
+                     if all(w in " ".join([self.st["clips"][i]["title"], self.st["clips"][i].get("hotkey") or "",
+                                           *(self.st["clips"][i].get("tags") or [])]).lower()
                             for w in words)]
             self.count_lbl.config(text=f"{len(order)} of {len(self.st['clips'])} clips"
                                   + ("  - Esc clears" if order else "  - no match"))
+        elif only != self.ALL_CLIPS:
+            self.count_lbl.config(text=f"{len(order)} of {len(self.st['clips'])} clips")
         elif hasattr(self, "count_lbl"):
             self.count_lbl.config(text=f"{len(order)} clip{'s' if len(order) != 1 else ''}")
         key = self.sort_key(self.st.get("sort_col"))
@@ -1088,7 +1351,12 @@ class App:
             if c.get("hotkey") and self.sp_clash(c["hotkey"]):
                 hk += "  ⚠ Soundpad"
             self.tree.insert("", "end", iid=str(i), tags=("fav",) if c.get("fav") else (),
-                             values=("★" if c.get("fav") else "☆", c["title"], length, fmt_added(added), hk))
+                             values=("★" if c.get("fav") else "☆", c["title"], length, fmt_added(added),
+                                     f"{c.get('vol', 100)}%", hk, ", ".join(c.get("tags") or [])))
+        if self.st["clips"]:
+            self.empty_lbl.place_forget()
+        else:
+            self.empty_lbl.place(relx=0.5, rely=0.55, anchor="center")
         if keep:
             still = [k for k in keep if self.tree.exists(k)]
             if still:
@@ -1471,8 +1739,9 @@ class App:
                 except Exception:
                     file_errs.append(c["title"])
                 try:                          # trim backup, if the clip was edited
-                    if os.path.exists(original_backup_path(c["path"])):
-                        os.remove(original_backup_path(c["path"]))
+                    for kept in (original_backup_path(c["path"]), volume_base_path(c["path"])):
+                        if os.path.exists(kept):
+                            os.remove(kept)
                 except Exception:
                     pass
             what = clips[0]["title"] if len(clips) == 1 else f"{len(clips)} clips"
@@ -1812,8 +2081,9 @@ class App:
             messagebox.showerror("Rename", f"Couldn't rename:\n{e}")
             return
         try:                                         # keep the editor's original backup with it
-            if os.path.exists(original_backup_path(old)):
-                os.replace(original_backup_path(old), original_backup_path(new_path))
+            for kept in (original_backup_path, volume_base_path):
+                if os.path.exists(kept(old)):
+                    os.replace(kept(old), kept(new_path))
         except Exception:
             pass
         clip["path"], clip["title"] = new_path, new
@@ -1833,9 +2103,9 @@ class App:
     # ----------------------------------------------------------- import
     def import_dialog(self):
         from tkinter import filedialog
-        pats = " ".join("*" + e for e in AUDIO_EXTS)
+        pats = " ".join("*" + e for e in (*AUDIO_EXTS, PACK_EXT))
         paths = filedialog.askopenfilenames(parent=self.root, title="Import audio files",
-                                            filetypes=[("Audio files", pats), ("All files", "*.*")])
+                                            filetypes=[("Audio files and clip packs", pats), ("All files", "*.*")])
         if paths:
             self.import_files(list(paths))
 
@@ -1898,14 +2168,19 @@ class App:
         if ans is not None:
             self.start_restore(path, ans)
 
-    def start_restore(self, path, with_settings):
+    def start_restore(self, paths, with_settings):
         self._backup_busy = True
-        self.set_status("Restoring...", "black")
+        paths = [paths] if isinstance(paths, str) else paths
+        self.set_status("Adding clips...", "black")
 
         def work():
             try:
+                r = {"files": [], "same": 0, "rekeyed": [], "failed": []}
+                pack = paths[0].lower().endswith(PACK_EXT)
                 try:
-                    r = restore_backup(self.st, path, with_settings)
+                    for path in paths:
+                        for k, v in restore_backup(self.st, path, with_settings, self.next_free_hotkey).items():
+                            r[k] += v
                 finally:                          # keep whatever came back, even if it stopped halfway
                     save_state(self.st)
                     self.ui_q.put(("call", self.after_restore))
@@ -1914,7 +2189,7 @@ class App:
                         self.sp.add(f)
                     except Exception:
                         break                     # Soundpad closed: each clip is added on its first play
-                bits = [f"{len(r['files'])} clip{'s' if len(r['files']) != 1 else ''} restored"]
+                bits = [f"{len(r['files'])} clip{'s' if len(r['files']) != 1 else ''} {'added' if pack else 'restored'}"]
                 if r["same"]:
                     bits.append(f"{r['same']} already here")
                 self.set_status(", ".join(bits) + (" + settings" if with_settings else "") + " ✓", "green")
@@ -1926,8 +2201,8 @@ class App:
                     text += "\n\n⚠ Couldn't be restored:\n  " + "\n  ".join(r["failed"][:8])
                 self.ui_q.put(("info", text))
             except Exception as e:
-                self.set_status("Restore failed", "orange")
-                self.ui_q.put(("error", f"The backup couldn't be restored:\n{e}"))
+                self.set_status("Couldn't add the clips", "orange")
+                self.ui_q.put(("error", f"The clips couldn't be brought in:\n{e}"))
             finally:
                 self._backup_busy = False
         threading.Thread(target=work, daemon=True).start()
@@ -1943,10 +2218,16 @@ class App:
         self.refresh_list()
 
     def import_files(self, paths):
-        packs = [p for p in paths if p.lower().endswith(BACKUP_EXT)]
-        if packs:                          # a backup dropped onto the window
-            self.ask_restore(packs[0])
-            return
+        saved = [p for p in paths if p.lower().endswith((BACKUP_EXT, PACK_EXT))]
+        if saved:                          # a backup or a friend's clip pack dropped onto the window
+            packs = [p for p in saved if p.lower().endswith(PACK_EXT)]
+            if packs:
+                self.ask_packs(packs)
+            else:
+                self.ask_restore(saved[0])
+            paths = [p for p in paths if p not in saved]
+            if not paths:
+                return
         files, skipped = [], []
         for p in paths:
             if os.path.isdir(p):           # a dropped folder: take the audio files inside it
@@ -2202,6 +2483,11 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.20": "• Volume per clip: double-click a clip's Volume, or right-click → Volume...\n"
+            "• Share with friends: select clips → right-click → Share with friends...\n"
+            "   They drag the file onto their app (v1.20 or newer)\n"
+            "• Tags: right-click → Tags. Once you have one, a filter appears by the search box\n"
+            "• Reminder: drag audio files or whole folders onto the window to import them",
     "1.19": "• Live sound meter next to \"Listening\": it moves when the app can hear your PC,\n"
             "   so you can see it's working before you need a clip\n"
             "• More ▾ → Back up everything: all clips, hotkeys and settings in one file\n"
@@ -2481,15 +2767,92 @@ ORIG_DIR = os.path.join(DATA_DIR, "originals")
 
 def original_backup_path(path):
     """Where the untrimmed original of a clip is kept (so a trim can be undone)."""
+    return _kept_path(ORIG_DIR, path)
+
+
+def _kept_path(folder, path):
     import hashlib
     h = hashlib.sha1(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()[:10]
-    return os.path.join(ORIG_DIR, f"{os.path.splitext(os.path.basename(path))[0]} [{h}].wav")
+    return os.path.join(folder, f"{os.path.splitext(os.path.basename(path))[0]} [{h}].wav")
+
+
+# Volume per clip: Soundpad has no volume per sound, so the clip's file itself is made louder or
+# quieter. The 100% version is kept here, so changing it again and again never loses quality.
+VOL_DIR = os.path.join(DATA_DIR, "volumes")
+
+
+def volume_base_path(path):
+    return _kept_path(VOL_DIR, path)
+
+
+def volume_source(path):
+    """The clip at 100% volume."""
+    base = volume_base_path(path)
+    return base if os.path.exists(base) else path
+
+
+def max_volume(audio):
+    """Highest volume (%) that doesn't distort. At least 100, at most 400."""
+    peak = int(np.abs(audio.astype(np.int32)).max()) if audio.size else 0
+    return max(100, min(400, int(100 * 0.98 * 32767 / max(peak, 1))))
+
+
+def set_clip_volume(clip, pct):
+    """Rewrite the clip's file at pct % of its recorded volume. Returns the volume really used."""
+    path = clip["path"]
+    base = volume_base_path(path)
+    audio, rate = read_wav16(volume_source(path))
+    pct = max(5, min(int(pct), max_volume(audio)))
+    if pct == clip.get("vol", 100):
+        return pct
+    clip.setdefault("added", os.stat(path).st_ctime)          # rewriting may reset the file's date
+    made = False
+    if not os.path.exists(base):
+        os.makedirs(VOL_DIR, exist_ok=True)
+        shutil.copyfile(path, base + ".tmp")
+        os.replace(base + ".tmp", base)
+        made = True
+    try:
+        write_wav16(path, audio if pct == 100 else
+                    np.clip(np.rint(audio * (pct / 100)), -32768, 32767).astype(np.int16), rate)
+    except Exception:
+        if made:
+            os.remove(base)
+        raise
+    if pct == 100:
+        os.remove(base)
+        clip.pop("vol", None)
+    else:
+        clip["vol"] = pct
+    return pct
+
+
+def forget_volume(clip):
+    """The clip's file was replaced (edited / restored): what it is now counts as 100%."""
+    clip.pop("vol", None)
+    try:
+        if os.path.exists(volume_base_path(clip["path"])):
+            os.remove(volume_base_path(clip["path"]))
+    except OSError as e:
+        print("volume copy:", e)
+
+
+def clean_tags(tags):
+    """Tidy tag names: no #, no doubles, max 24 letters."""
+    out = []
+    for t in tags if isinstance(tags, (list, tuple)) else []:
+        t = " ".join(str(t).replace(",", " ").split()).lstrip("# ")[:24].strip()
+        if t and t.lower() not in [x.lower() for x in out]:
+            out.append(t)
+    return out
 
 
 # ------------------------------------------------------------- backup / restore
 # A backup is a zip: backup.json (settings + clip list) and the .wav files.
 BACKUP_EXT = ".sprbackup"
+PACK_EXT = ".sprclips"             # the same kind of file, with only some clips: for friends
 BACKUP_FORMAT = 1
+MAX_CLIP_BYTES = 300_000_000       # refuse nonsense sizes in files that come from someone else
 # only settings that make sense on another PC; never folders, clips or "already seen" flags
 BACKUP_SETTINGS = [k for k in DEFAULTS if k not in ("save_dir", "clips", "seen_help")]
 
@@ -2502,8 +2865,9 @@ def _sha1(f):
     return h.hexdigest()
 
 
-def write_backup(st, out):
-    """Save st's clips + settings into the file `out`. Returns (clips saved, [titles not readable])."""
+def write_backup(st, out, pack=False):
+    """Save st's clips + settings into the file `out`. Returns (clips saved, [titles not readable]).
+    pack=True: for a friend - only sound, name, tags; no settings, hotkeys, dates or originals."""
     import zipfile
     tmp, done, missing = out + ".tmp", 0, []
     clips = []
@@ -2515,19 +2879,27 @@ def write_backup(st, out):
                         sha = _sha1(f)
                     entry = {"title": c["title"], "hotkey": c.get("hotkey"), "fav": bool(c.get("fav")),
                              "added": c.get("added") or os.stat(c["path"]).st_ctime,
-                             "sha1": sha, "file": f"clips/{i:04d}.wav"}
+                             "sha1": sha, "file": f"clips/{i:04d}.wav", "tags": c.get("tags") or []}
+                    if pack:
+                        entry = {k: entry[k] for k in ("title", "sha1", "file", "tags")}
                     z.write(c["path"], entry["file"])
                 except OSError:
                     missing.append(c["title"])
                     continue
                 orig = original_backup_path(c["path"])      # "Restore original" of an edited clip
-                if os.path.exists(orig):
+                base = volume_base_path(c["path"])          # the clip at 100% volume
+                if c.get("vol") and os.path.exists(base) and not pack:
+                    entry.update(vol=c["vol"], base=f"volumes/{i:04d}.wav")
+                    with open(base, "rb") as f:
+                        entry["base_sha1"] = _sha1(f)
+                    z.write(base, entry["base"])
+                if os.path.exists(orig) and not pack:
                     entry["original"] = f"originals/{i:04d}.wav"
                     z.write(orig, entry["original"])
                 clips.append(entry)
                 done += 1
             z.writestr("backup.json", json.dumps({
-                "app": "SoundpadRecorder", "format": BACKUP_FORMAT, "version": VERSION,
+                "app": "SoundpadRecorder", "format": BACKUP_FORMAT, "version": VERSION, "pack": pack,
                 "created": f"{datetime.now():%d %b %Y %H:%M}", "clips": clips,
                 "settings": {k: st[k] for k in BACKUP_SETTINGS if k in st}}, indent=1))
         with zipfile.ZipFile(tmp) as z:                     # read it back before calling it a backup
@@ -2555,12 +2927,14 @@ def read_backup_info(path):
     return info
 
 
-def restore_backup(st, path, with_settings=True):
+def restore_backup(st, path, with_settings=True, free_hotkey=lambda: None):
     """Add a backup's clips (and settings) to st. Never deletes or overwrites a clip.
     Returns {"files": [new paths], "same": n, "rekeyed": [...], "failed": [...]}."""
     import zipfile
     info = read_backup_info(path)
     res = {"files": [], "same": 0, "rekeyed": [], "failed": []}
+    pack = bool(info.get("pack")) or path.lower().endswith(PACK_EXT)
+    with_settings = with_settings and not pack
     base = [k for k, _ in App.BASE_KEYS]
     if with_settings:
         got = info.get("settings") or {}
@@ -2574,17 +2948,22 @@ def restore_backup(st, path, with_settings=True):
                 c["hotkey"] = None
     os.makedirs(st["save_dir"], exist_ok=True)
     os.makedirs(ORIG_DIR, exist_ok=True)
+    os.makedirs(VOL_DIR, exist_ok=True)
 
-    here, lost = {}, {}                             # sha1 -> clip we have; title -> clip whose file is gone
+    here, lost = set(), {}                          # sha1s of clips we have; title -> clip whose file is gone
     for c in st["clips"]:
-        try:
-            with open(c["path"], "rb") as f:
-                here[_sha1(f)] = c
-        except OSError:
-            lost.setdefault(c["title"], c)
+        for f_path in {c["path"], volume_source(c["path"])}:       # at its volume and at 100%
+            try:
+                with open(f_path, "rb") as f:
+                    here.add(_sha1(f))
+            except OSError:
+                if not pack:
+                    lost.setdefault(c["title"], c)
 
     def extract(z, name, dest):
         tmp = dest + ".tmp"
+        if z.getinfo(name).file_size > MAX_CLIP_BYTES:
+            raise ValueError("it's too big to be a clip")
         try:
             with z.open(name) as src, open(tmp, "wb") as f:
                 shutil.copyfileobj(src, f)          # zipfile checks the CRC while reading
@@ -2600,12 +2979,23 @@ def restore_backup(st, path, with_settings=True):
         for e in info["clips"]:
             title = str(e.get("title") or "Clip") if isinstance(e, dict) else "?"
             try:
-                if e.get("sha1") in here:
+                if e.get("sha1") in here or (e.get("base_sha1") and e["base_sha1"] in here):
                     res["same"] += 1
                     continue
                 dest = unique_clip_path(st["save_dir"], clean_title(title) or "Clip")
                 extract(z, e["file"], dest)
-                if e.get("original"):
+                vol = e.get("vol") if e.get("base") and not pack else None
+                if isinstance(vol, int) and 5 <= vol <= 400:
+                    try:
+                        extract(z, e["base"], volume_base_path(dest))
+                    except Exception as err:
+                        print("volume copy:", err)
+                        vol = None
+                else:
+                    vol = None
+                extra = {**({"vol": vol} if vol else {}), **({"tags": clean_tags(e.get("tags"))}
+                                                            if clean_tags(e.get("tags")) else {})}
+                if e.get("original") and not pack:
                     try:
                         extract(z, e["original"], original_backup_path(dest))
                     except Exception as err:
@@ -2614,23 +3004,23 @@ def restore_backup(st, path, with_settings=True):
                 old = lost.pop(title, None)
                 if old:                             # still in the list, only its file was gone
                     old["path"] = dest
+                    old.pop("vol", None)
+                    old.update(extra)
                     if isinstance(e.get("added"), (int, float)):
                         old["added"] = e["added"]
-                    here[e.get("sha1")] = old
                     continue
-                key = e.get("hotkey") or None
+                key = free_hotkey() if pack else e.get("hotkey") or None
                 used = {c.get("hotkey") for c in st["clips"]} | {st[k] for k in base}
-                if key and key in used:
+                if key and key in used and not pack:
                     # a free one, but not one that another clip in the backup is about to get back
                     key = next((k for k in st["hotkey_pool"] if k not in used and k not in wanted), None)
                     res["rekeyed"].append(f"{title}: {keyname(key) if key else 'no hotkey'}")
-                clip = {"path": dest, "title": title, "hotkey": key}
-                if e.get("fav"):
+                clip = {"path": dest, "title": title[:200], "hotkey": key, **extra}
+                if e.get("fav") and not pack:
                     clip["fav"] = True
-                if isinstance(e.get("added"), (int, float)):
+                if isinstance(e.get("added"), (int, float)) and not pack:
                     clip["added"] = e["added"]
                 st["clips"].append(clip)
-                here[e.get("sha1")] = clip
             except OSError as err:
                 if getattr(err, "errno", None) == 28:
                     raise OSError("The disk is full.")
@@ -3820,14 +4210,21 @@ class ClipEditor:
             backup = original_backup_path(self.path)
             if not os.path.exists(backup):           # keep the very first original only
                 os.makedirs(ORIG_DIR, exist_ok=True)
-                import shutil
-                shutil.copy2(self.path, backup)
+                shutil.copy2(volume_source(self.path), backup)
             write_wav16(self.path, trimmed, self.rate)
         except Exception as e:
             messagebox.showerror("Edit clip", f"Couldn't save:\n{e}", parent=self.win)
             return
+        self.saved_over()
         self.reload(trimmed)
         self.app.set_status(f"Saved {self.clip['title']} ({fmt_time(len(trimmed) / self.rate)})", "green")
+
+    def saved_over(self):
+        had = "vol" in self.clip
+        forget_volume(self.clip)
+        if had:
+            save_state(self.app.st)
+            self.app.refresh_list(keep_selection=True)
 
     def save_as_new(self):
         self.player.stop()
@@ -3862,6 +4259,7 @@ class ClipEditor:
         except Exception as e:
             messagebox.showerror("Edit clip", f"Couldn't restore:\n{e}", parent=self.win)
             return
+        self.saved_over()
         self.reload(audio)
         self.app.set_status(f"Restored original {self.clip['title']}", "green")
 
