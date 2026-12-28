@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.20"        # bump this before running make_update.py
+VERSION = "1.21"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -71,7 +71,11 @@ DEFAULTS = {
     "notify_sound": True,            # short chime when a clip is saved
     "play_on_mic": True,             # send to Soundpad's mic output (others hear it)
     "play_on_speakers": True,        # also hear it yourself
-    "hotkey_pool": [f"ctrl+alt+{k}" for k in "1234567890qwertyuiopasdfghjklzxcvbnm"],
+    "hotkey_pool": [f"ctrl+alt+{k}" for k in "1234567890qwertyuiopasdfghjklzxcvbnm"],   # for new clips
+    "pool_mode": "rule",             # where hotkey_pool comes from: "rule" | "block" (recorded keys)
+    "pool_mods": "ctrl+alt",         # the rule: keys to hold ...
+    "pool_keys": "both",             # ... and what comes after (KEY_SETS)
+    "pool_block": [],                # the recorded keys
     "clips": [],                     # [{"path":..., "title":..., "hotkey":...}]
 }
 OBSOLETE_KEYS = ("record_key", "stop_key", "max_seconds")
@@ -1475,12 +1479,25 @@ class App:
         self.pause_hotkeys()
         s = self.st
         self.bind_errors = []
+        pad_used = {k for k in [s[b] for b, _ in self.BASE_KEYS] + [c.get("hotkey") for c in s["clips"]]
+                    if k and "num " in k}
 
         def add(key, fn):
             if not key:          # key set to OFF
                 return
             try:
-                self.hotkey_handles.append(keyboard.add_hotkey(key, fn, suppress=False))
+                if "num " in key:              # only from the number pad
+                    go = lambda: pressed_on_pad() is not False and fn()
+                elif shares_pad_key(key, pad_used):   # that number pad key has its own job
+                    digit = key[-1].isdigit()
+                    go = lambda: pressed_on_pad() in ((None,) if digit else (None, False)) and fn()
+                elif key[-1] in "0123456789.,*" and not re.search(r"f\d+$", key):
+                    # a plain 1 also works from the number pad, but not from End, which has pad 1's code
+                    go = lambda: pressed_on_pad() is not False and fn()
+                else:
+                    go = fn
+                for code in hotkey_codes(key):
+                    self.hotkey_handles.append(keyboard.add_hotkey(code, go, suppress=False))
             except Exception as e:
                 self.bind_errors.append(key)
                 print(f"Could not bind {key}: {e}")
@@ -1507,12 +1524,28 @@ class App:
         return run
 
     def next_free_hotkey(self):
-        used = {c.get("hotkey") for c in self.st["clips"]}
-        used |= {self.st[k] for k, _ in self.BASE_KEYS}
-        for k in self.st["hotkey_pool"]:
-            if k not in used and not self.sp_clash(k):
-                return k
-        return None
+        return next(self.free_hotkeys(self.st["hotkey_pool"]), None)
+
+    def free_hotkeys(self, keys, clips=None, base=None):
+        """Those of keys that no clip, record key or Soundpad uses, in order."""
+        used = {key_id(c.get("hotkey")) for c in (self.st["clips"] if clips is None else clips)}
+        used |= {key_id(k) for k in (base or [self.st[k] for k, _ in self.BASE_KEYS])}
+        return (k for k in keys if key_id(k) not in used and not self.sp_clash(k))
+
+    def move_clips_to_pool(self):
+        """Give every clip that has a hotkey a new one from the list, keeping their order.
+        Returns how many didn't fit (those keep their old hotkey)."""
+        pool = {k: n for n, k in enumerate(DEFAULTS["hotkey_pool"])}
+        clips = [c for c in self.st["clips"] if c.get("hotkey")]
+        clips.sort(key=lambda c: pool.get(c["hotkey"], len(pool)))
+        new = list(self.free_hotkeys(self.st["hotkey_pool"], clips=[]))
+        for c, k in zip(clips, new):
+            c["hotkey"] = k
+        taken, left = {key_id(k) for k in new[:len(clips)]}, clips[len(new):]
+        for c in left:
+            if key_id(c["hotkey"]) in taken:
+                c["hotkey"] = None
+        return len(left)
 
     # ----------------------------------------------------------- saving
     def save_last(self, seconds):
@@ -1572,7 +1605,7 @@ class App:
         except Exception:
             pass
         if ok:
-            key = f"Hotkey:  {keyname(hotkey)}" if hotkey else "No free hotkey - set one in the app"
+            key = f"Hotkey:  {keyname(hotkey)}" if hotkey else "No free hotkey left - add keys in Settings"
             extra = "" if sp_ok else "Soundpad isn't open - it'll be added when you play it"
             self.toast.show("✓  Clip saved", text, key, extra, C["green"])
         else:
@@ -1769,16 +1802,45 @@ class App:
         self.hotkey_handles = []
 
     def capture_combo(self, on_done):
-        """Wait (in a thread) for the user to press a key combo; Esc cancels -> None."""
+        """Wait for the user to press a key combo; Esc cancels -> None. (Ends on the first key let go.)"""
         self.pause_hotkeys()
+        held, state = {}, {}
 
-        def work():
-            try:
-                combo = keyboard.read_hotkey(suppress=False)
-            except Exception:
-                combo = "esc"
-            self.root.after(0, lambda: on_done(None if combo == "esc" else combo))
-        threading.Thread(target=work, daemon=True).start()
+        def on_key(e):
+            if state.get("done"):
+                return
+            if e.event_type == "down":
+                held[e.scan_code] = event_key(e)
+            elif held:                               # (ignore letting go of the key that opened this)
+                state["done"] = True
+                combo = join_combo(held.values())
+                self.ui_q.put(("call", lambda: finish(None if combo in ("esc", "") else combo)))
+
+        def finish(combo):
+            keyboard.unhook(state["hook"])
+            on_done(combo)
+        state["hook"] = keyboard.hook(on_key)
+
+    def record_keys(self, on_combo):
+        """Report every key (combo) pressed until the returned function is called. For macro pads:
+        each press counts by itself, however quickly the pad sends it."""
+        self.pause_hotkeys()
+        mods, down = {}, set()
+
+        def on_key(e):
+            name = event_key(e)
+            if name in _MOD_NAMES:
+                mods.pop(e.scan_code, None)
+                if e.event_type == "down":
+                    mods[e.scan_code] = name
+            elif e.event_type == "up":
+                down.discard(e.scan_code)
+            elif name and e.scan_code not in down:           # not a held key repeating itself
+                down.add(e.scan_code)
+                combo = join_combo([*mods.values(), name])
+                self.ui_q.put(("call", lambda: on_combo(combo)))
+        hook = keyboard.hook(on_key)
+        return lambda: keyboard.unhook(hook)
 
     def change_keys(self):
         win = tk.Toplevel(self.root)
@@ -1786,15 +1848,21 @@ class App:
         win.title("Settings")
         win.resizable(False, False)
         win.transient(self.root)
+        nb = ttk.Notebook(win)
+        nb.grid(row=0, column=0, padx=10, pady=(10, 0), sticky="nswe")
+        tab_keys, tab_rec, tab_app = (ttk.Frame(nb, padding=(0, 6)) for _ in range(3))
+        for tab, title in ((tab_keys, "Hotkeys"), (tab_rec, "Recording"), (tab_app, "App")):
+            nb.add(tab, text=title)
+            tab.columnconfigure(0, weight=1)
         pending = {k: self.st.get(k) or "" for k, _ in self.BASE_KEYS}
         buttons = {}
         busy = {"key": None}
         toggle = tk.BooleanVar(value=bool(pending["rec_start_key"]) and
                                pending["rec_start_key"] == pending["rec_stop_key"])
 
-        keys_box = ttk.LabelFrame(win, text="Hotkeys  (click a button, then press the keys you want)",
+        keys_box = ttk.LabelFrame(tab_keys, text="Record keys  (click a button, then press the keys you want)",
                                   padding=8)
-        keys_box.grid(row=0, column=0, padx=10, pady=(10, 4), sticky="we")
+        keys_box.grid(row=0, column=0, padx=10, pady=4, sticky="we")
 
         def refresh_buttons():
             if toggle.get():
@@ -1810,6 +1878,7 @@ class App:
         def bind(k):
             if busy["key"]:
                 return
+            stop_recording()
             busy["key"] = k
             refresh_buttons()
 
@@ -1844,6 +1913,7 @@ class App:
                     + "\n\nPressing it will do both. Use it anyway?", parent=win):
                 return
             pending[k] = combo
+            show_pool()
 
         off_btns = {}
         for r, (k, label) in enumerate(self.BASE_KEYS):
@@ -1852,15 +1922,122 @@ class App:
             b.grid(row=r, column=1, padx=6, pady=3)
             buttons[k] = b
             o = ttk.Button(keys_box, text="Off", width=5,
-                           command=lambda k=k: (pending.__setitem__(k, ""), refresh_buttons()))
+                           command=lambda k=k: (pending.__setitem__(k, ""), refresh_buttons(), show_pool()))
             o.grid(row=r, column=2, pady=3)
             off_btns[k] = o
         ttk.Checkbutton(keys_box, text="Use the START key to stop too (press once to start, again to stop)",
                         variable=toggle, command=refresh_buttons).grid(
             row=len(self.BASE_KEYS), column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        len_box = ttk.LabelFrame(win, text="Clip lengths (seconds)", padding=8)
-        len_box.grid(row=1, column=0, padx=10, pady=4, sticky="we")
+        # ---- keys for new clips
+        pool_box = ttk.LabelFrame(tab_keys, text="Keys for new clips  (handed out in this order)", padding=8)
+        pool_box.grid(row=1, column=0, padx=10, pady=4, sticky="we")
+        mode = tk.StringVar(value=self.st["pool_mode"])
+        held = [m for m in ("ctrl", "alt", "shift")]
+        mod_vars = {m: tk.BooleanVar(value=m in self.st["pool_mods"].split("+")) for m in held}
+        labels = {k: v[0] for k, v in KEY_SETS.items()}
+        after = tk.StringVar(value=labels.get(self.st["pool_keys"], labels["both"]))
+        block = list(self.st["pool_block"])
+        move = tk.BooleanVar(value=False)
+        rec = {"stop": None}
+
+        ttk.Radiobutton(pool_box, text="Make a rule:", value="rule", variable=mode,
+                        command=lambda: show_pool()).grid(row=0, column=0, sticky="w")
+        rule_row = ttk.Frame(pool_box)
+        rule_row.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        for m in held:
+            ttk.Checkbutton(rule_row, text=m.capitalize(), variable=mod_vars[m],
+                            command=lambda: (mode.set("rule"), show_pool())).pack(side="left", padx=(0, 8))
+        ttk.Label(rule_row, text="+").pack(side="left", padx=(0, 8))
+        after_box = ttk.Combobox(rule_row, textvariable=after, values=list(labels.values()), state="readonly", width=22)
+        after_box.pack(side="left")
+        after_box.bind("<<ComboboxSelected>>", lambda e: (mode.set("rule"), show_pool(), after_box.selection_clear()))
+
+        ttk.Radiobutton(pool_box, text="Use my own keys:", value="block", variable=mode,
+                        command=lambda: show_pool()).grid(row=1, column=0, sticky="nw", pady=(8, 0))
+        own = ttk.Frame(pool_box)
+        own.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+        lst = tk.Listbox(own, height=5, width=26, bg=C["panel"], fg=C["fg"], selectbackground=C["sel"],
+                         highlightthickness=0, relief="flat", activestyle="none", exportselection=False)
+        lst.grid(row=0, column=0, rowspan=4, sticky="ns")
+        lst_sb = ttk.Scrollbar(own, orient="vertical", command=lst.yview)
+        lst_sb.grid(row=0, column=1, rowspan=4, sticky="ns")
+        lst.config(yscrollcommand=lst_sb.set)
+        rec_btn = ttk.Button(own, text="Record my keys", width=20, command=lambda: toggle_recording())
+        rec_btn.grid(row=0, column=2, padx=(8, 0), pady=(0, 4))
+
+        def drop_key():
+            for n in reversed(lst.curselection()):
+                del block[n]
+            show_pool()
+        ttk.Button(own, text="Remove selected", width=20, command=drop_key).grid(row=1, column=2, padx=(8, 0), pady=(0, 4))
+        ttk.Button(own, text="Start over", width=20,
+                   command=lambda: (block.clear(), show_pool())).grid(row=2, column=2, padx=(8, 0))
+
+        pool_lbl = ttk.Label(pool_box, justify="left", wraplength=560)
+        pool_lbl.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        warn_lbl = tk.Label(pool_box, justify="left", wraplength=560, fg=C["orange"], bg=C["bg"], anchor="w")
+        warn_lbl.grid(row=3, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(pool_box, text="Also move the clips I already have onto these keys", variable=move).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Label(pool_box, foreground=C["muted"], justify="left", text=(
+            "Macro pad or extra keys: set them to send F13-F24 or combos like Ctrl+Alt+Shift+1 in the pad's own\n"
+            "software, then record them here. A key that just sends \"1\" looks the same as the 1 on your keyboard.")
+                  ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        def rule():
+            return ("+".join(m for m in held if mod_vars[m].get()),
+                    next((k for k, v in labels.items() if v == after.get()), "both"))
+
+        def pool_now():
+            return list(block) if mode.get() == "block" else rule_keys(*rule())
+
+        def show_pool():
+            if list(lst.get(0, "end")) != [keyname(k) for k in block]:
+                lst.delete(0, "end")
+                lst.insert("end", *[keyname(k) for k in block])
+                lst.see("end")
+            keys = pool_now()
+            free = list(self.free_hotkeys(keys, base=[v or None for v in pending.values()]))
+            if keys:
+                pool_lbl.config(text=f"{len(keys)} key{'s' if len(keys) != 1 else ''}, {len(keys) - len(free)} in use.  "
+                                + (f"Next clip gets {keyname(free[0])}" if free else "None free: new clips get no hotkey"))
+                warn_lbl.config(text=key_list_warning(keys))
+            else:
+                pool_lbl.config(text="No keys yet" if mode.get() == "block" else "No keys")
+                warn_lbl.config(text="Click \"Record my keys\" and press each key you want, in order."
+                                if mode.get() == "block" else
+                                "Shift doesn't work with the number pad: Windows turns those keys into arrows.")
+
+        def add_key(combo):
+            if not rec["stop"] or not win.winfo_exists():
+                return
+            if combo == "esc":
+                stop_recording()
+            elif key_id(combo) not in [key_id(k) for k in block]:
+                block.append(combo)
+                show_pool()
+
+        def stop_recording():
+            if rec["stop"]:
+                rec["stop"]()
+                rec["stop"] = None
+                rec_btn.config(text="Record my keys", style="TButton")
+
+        def toggle_recording():
+            if rec["stop"]:
+                stop_recording()
+            elif not busy["key"]:
+                mode.set("block")
+                rec_btn.config(text="Done (or press Esc)", style="Accent.TButton")
+                rec["stop"] = self.record_keys(add_key)
+                lst.focus_set()                      # so Space / Enter are recorded, not clicking buttons
+                show_pool()
+        for seq in ("<Key>", "<Alt-Key>"):           # keys pressed for recording do nothing else here
+            lst.bind(seq, lambda e: "break" if rec["stop"] else None)
+
+        len_box = ttk.LabelFrame(tab_rec, text="Clip lengths (seconds)", padding=8)
+        len_box.grid(row=0, column=0, padx=10, pady=4, sticky="we")
         secs = {}
         for c, (k, label) in enumerate([("clip_a_seconds", "Clip A"), ("clip_b_seconds", "Clip B")]):
             ttk.Label(len_box, text=label).grid(row=0, column=c * 2, padx=(0 if c == 0 else 16, 4))
@@ -1868,8 +2045,8 @@ class App:
             ttk.Spinbox(len_box, from_=1, to=120, width=5, textvariable=v).grid(row=0, column=c * 2 + 1)
             secs[k] = v
 
-        src_box = ttk.LabelFrame(win, text="What to record", padding=8)
-        src_box.grid(row=2, column=0, padx=10, pady=4, sticky="we")
+        src_box = ttk.LabelFrame(tab_rec, text="What to record", padding=8)
+        src_box.grid(row=1, column=0, padx=10, pady=4, sticky="we")
         src = tk.StringVar(value=self.st.get("rec_source", "all"))
         app_var = tk.StringVar(value=self.st.get("rec_app", ""))
         ttk.Radiobutton(src_box, text="Everything you hear (default)", value="all",
@@ -1916,31 +2093,61 @@ class App:
                   ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         folder = tk.StringVar(value=self.st["save_dir"])
-        fr = ttk.LabelFrame(win, text="Save folder", padding=8)
-        fr.grid(row=3, column=0, padx=10, pady=4, sticky="we")
-        ttk.Label(fr, textvariable=folder, width=48).pack(side="left")
+        fr = ttk.LabelFrame(tab_rec, text="New clips", padding=8)
+        fr.grid(row=2, column=0, padx=10, pady=4, sticky="we")
+        ttk.Label(fr, text="Save in:").grid(row=0, column=0, sticky="w")
+        ttk.Label(fr, textvariable=folder, width=48).grid(row=0, column=1, sticky="w", padx=6)
 
         def browse():
             from tkinter import filedialog
             d = filedialog.askdirectory(parent=win, initialdir=folder.get())
             if d:
                 folder.set(os.path.normpath(d))
-        ttk.Button(fr, text="Browse...", command=browse).pack(side="left", padx=4)
+        ttk.Button(fr, text="Browse...", command=browse).grid(row=0, column=2)
 
         def reset():
-            for k, _ in self.BASE_KEYS:
-                pending[k] = DEFAULTS[k]
-            for k, v in secs.items():
-                v.set(str(DEFAULTS[k]))
-            toggle.set(False)
-            refresh_buttons()
+            """Only what's on the open tab (never the save folder or recorded keys)."""
+            tab = nb.index("current")
+            if tab == 0:
+                stop_recording()
+                for k, _ in self.BASE_KEYS:
+                    pending[k] = DEFAULTS[k]
+                toggle.set(False)
+                mode.set(DEFAULTS["pool_mode"])
+                for m, v in mod_vars.items():
+                    v.set(m in DEFAULTS["pool_mods"].split("+"))
+                after.set(labels[DEFAULTS["pool_keys"]])
+                move.set(False)
+                refresh_buttons()
+                show_pool()
+            elif tab == 1:
+                for k, v in secs.items():
+                    v.set(str(DEFAULTS[k]))
+                src.set("all")
+                spk.set(follow)
+                auto_norm.set(DEFAULTS["auto_normalize"])
+            else:
+                for v, k in ((pop, "notify_popup"), (snd, "notify_sound"), (to_tray, "close_to_tray"),
+                             (auto_upd, "auto_update_check")):
+                    v.set(DEFAULTS[k])
 
         def close():
+            stop_recording()
             win.destroy()
             if not busy["key"]:
                 self.register_hotkeys()
 
         def save():
+            stop_recording()
+            if not pool_now():
+                nb.select(tab_keys)
+                messagebox.showinfo("Settings", "Your list of keys for new clips is empty.\n\nRecord some keys, "
+                                    "or choose \"Make a rule\".", parent=win)
+                return
+            if move.get() and not messagebox.askyesno("Settings", (
+                    "Give all your clips that have a hotkey a new one from this list?\n\n"
+                    "Their old hotkeys stop working."), parent=win):
+                return
             for k, v in secs.items():
                 try:
                     self.st[k] = max(1, min(120, int(float(v.get()))))
@@ -1951,8 +2158,17 @@ class App:
             for k, _ in self.BASE_KEYS:
                 self.st[k] = pending[k]
                 for c in self.st["clips"]:          # a base key wins over a clip hotkey
-                    if pending[k] and c.get("hotkey") == pending[k]:
+                    if pending[k] and same_key(c.get("hotkey"), pending[k]):
                         c["hotkey"] = None
+            self.st["pool_mode"], self.st["pool_block"] = mode.get(), list(block)
+            self.st["pool_mods"], self.st["pool_keys"] = rule()
+            self.st["hotkey_pool"] = pool_now()
+            if move.get():
+                left = self.move_clips_to_pool()
+                if left:
+                    messagebox.showinfo("Settings", f"There weren't enough keys for {left} "
+                                        f"clip{'s' if left != 1 else ''}. "
+                                        "They keep their old hotkey where it's still free.", parent=win)
             self.st["save_dir"] = folder.get()
             os.makedirs(self.st["save_dir"], exist_ok=True)
             self.st["auto_update_check"] = auto_upd.get()
@@ -1967,9 +2183,9 @@ class App:
             app_name = app_var.get().strip()
             if app_name and not app_name.lower().endswith(".exe"):
                 app_name += ".exe"
-            mode = src.get() if app_name else "all"
+            source = src.get() if app_name else "all"
             self.st["rec_device"] = "" if spk.get() == follow else spk.get()
-            self.st["rec_source"], self.st["rec_app"] = mode, app_name   # audio thread restarts within ~3 s
+            self.st["rec_source"], self.st["rec_app"] = source, app_name   # audio thread restarts within ~3 s
             save_state(self.st)
             if self.buffer:
                 self.buffer.keep = self.keep_seconds()
@@ -1977,33 +2193,36 @@ class App:
             self.refresh_list()
             close()
 
-        opts = ttk.Frame(win)
-        opts.grid(row=4, column=0, padx=12, pady=(4, 0), sticky="w")
         auto_upd = tk.BooleanVar(value=self.st.get("auto_update_check", True))
         to_tray = tk.BooleanVar(value=self.st.get("close_to_tray", True))
         auto_norm = tk.BooleanVar(value=self.st.get("auto_normalize", False))
         pop = tk.BooleanVar(value=self.st.get("notify_popup", True))
         snd = tk.BooleanVar(value=self.st.get("notify_sound", True))
         boot = tk.BooleanVar(value=get_autostart() is not None)
-        ttk.Checkbutton(opts, text="Pop-up in the corner when a clip is saved (shows its hotkey)",
-                        variable=pop).pack(anchor="w", pady=1)
-        ttk.Checkbutton(opts, text="Play a short sound when a clip is saved", variable=snd).pack(anchor="w", pady=1)
-        boot_cb = ttk.Checkbutton(opts, text="Start with Windows (hidden in the tray, hotkeys ready)", variable=boot)
-        boot_cb.pack(anchor="w", pady=1)
-        if not getattr(sys, "frozen", False):
-            boot_cb.state(["disabled"])
-        for text, var in (("Closing the window keeps the app running in the tray (hotkeys keep working)", to_tray),
-                          ("Auto-level new clips (makes quiet and loud recordings about the same volume)", auto_norm),
-                          ("Check GitHub for updates when the app starts", auto_upd)):
-            ttk.Checkbutton(opts, text=text, variable=var).pack(anchor="w", pady=1)
+        ttk.Checkbutton(fr, text="Auto-level (makes quiet and loud recordings about the same volume)",
+                        variable=auto_norm).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        for r, (title, rows) in enumerate((
+                ("When a clip is saved", (("Show a pop-up in the corner with its hotkey", pop),
+                                          ("Play a short sound", snd))),
+                ("Start and close", (("Start with Windows (hidden in the tray, hotkeys ready)", boot),
+                                     ("Closing the window keeps the app running in the tray (hotkeys keep working)", to_tray))),
+                ("Updates", (("Check GitHub for updates when the app starts", auto_upd),)))):
+            box = ttk.LabelFrame(tab_app, text=title, padding=8)
+            box.grid(row=r, column=0, padx=10, pady=4, sticky="we")
+            for text, var in rows:
+                cb = ttk.Checkbutton(box, text=text, variable=var)
+                cb.pack(anchor="w", pady=1)
+                if var is boot and not getattr(sys, "frozen", False):
+                    cb.state(["disabled"])
 
         bottom = ttk.Frame(win, padding=(10, 6, 10, 10))
-        bottom.grid(row=5, column=0, sticky="we")
-        ttk.Button(bottom, text="Reset to defaults", command=reset).pack(side="left")
+        bottom.grid(row=1, column=0, sticky="we")
+        ttk.Button(bottom, text="Reset this tab", command=reset).pack(side="left")
         ttk.Button(bottom, text="Cancel", command=close).pack(side="right")
         ttk.Button(bottom, text="Save", command=save).pack(side="right", padx=6)
         win.protocol("WM_DELETE_WINDOW", close)
         refresh_buttons()
+        show_pool()
         dark_titlebar(win)
         win.deiconify()
 
@@ -2364,6 +2583,113 @@ def combo_id(combo):
     return (frozenset(mods), vk) if vk else None
 
 
+# Number pad keys have the same scan code as other keys (pad 1 = End, and the keyboard library
+# also files it under "1"), so they get names of their own: "num 1", "num star", ...
+_PAD_KEYS = {82: "num 0", 79: "num 1", 80: "num 2", 81: "num 3", 75: "num 4", 76: "num 5", 77: "num 6",
+             71: "num 7", 72: "num 8", 73: "num 9", 55: "num star", 74: "num minus", 78: "num plus",
+             83: "num dot", 53: "num slash", 28: "num enter"}
+_PAD_SCANS = {name: code for code, name in _PAD_KEYS.items()}
+_VK_NAMES.update({"num star": 0x6A, "num plus": 0x6B, "num minus": 0x6D, "num dot": 0x6E, "num slash": 0x6F,
+                  "num enter": 0x10D})                       # (Windows has no code of its own for pad Enter)
+
+
+def event_key(e):
+    """Name of the key in a keyboard event; for number pad keys the pad name."""
+    if getattr(e, "is_keypad", False) and e.scan_code in _PAD_KEYS:
+        return _PAD_KEYS[e.scan_code]
+    name = (e.name or "").lower()
+    if len(name) == 1 and (e.scan_code or 0) > 0:          # Shift+1 arrives as "!": use what's on the key
+        plain = ctypes.windll.user32.MapVirtualKeyW(ctypes.windll.user32.MapVirtualKeyW(e.scan_code, 1), 2) & 0xFFFF
+        name = chr(plain).lower() if plain > 32 else name
+    return "plus" if name == "+" else name
+
+
+def join_combo(names):
+    """['shift', 'a', 'left ctrl'] -> 'ctrl+shift+a'."""
+    mods = {_MOD_NAMES[n] for n in names if n in _MOD_NAMES}
+    return "+".join([m for m in ("ctrl", "alt", "shift", "windows") if m in mods]
+                    + sorted({n for n in names if n and n not in _MOD_NAMES}))
+
+
+def hotkey_codes(combo):
+    """What to give keyboard.add_hotkey for this combo (a list: each one is added).
+    Number pad keys go by scan code, as its names can't say which 1. F13-F24 are added twice: some
+    macro pad software sends them without a scan code, and the library then reports minus the key code.
+    (Always flat tuples: it misreads nested ones as a separate hotkey per key.)"""
+    *mods, key = combo.split("+")
+    if key in _PAD_SCANS:
+        return [(*mods, _PAD_SCANS[key])]
+    if re.fullmatch(r"f(1[3-9]|2[0-4])", key):
+        return [combo, (*mods, -_vk_of(key))]
+    return [combo]
+
+
+def pressed_on_pad():
+    """Is the key being pressed right now on the number pad? None if unknown."""
+    try:
+        for e in list(keyboard._pressed_events.values()):
+            if e.scan_code in _PAD_KEYS:
+                return bool(e.is_keypad)
+    except Exception:
+        pass
+    return None
+
+
+def shares_pad_key(combo, pad_combos):
+    """Would pressing one of pad_combos ('ctrl+num 1') also set off this one ('ctrl+1', 'ctrl+end')?"""
+    me = combo_id(combo)
+    try:
+        codes = set(keyboard.key_to_scan_codes(combo.split("+")[-1]))
+    except Exception:
+        return False
+    return bool(me) and any(combo_id(p)[0] == me[0] and _PAD_SCANS.get(p.split("+")[-1]) in codes
+                            for p in pad_combos if combo_id(p))
+
+
+def key_id(combo):
+    return combo_id(combo) or combo
+
+
+# ---- which hotkeys new clips get
+_LETTERS = "qwertyuiopasdfghjklzxcvbnm"
+KEY_SETS = {"both": ("Numbers, then letters", [*"1234567890", *_LETTERS]),
+            "numbers": ("Numbers (1-0)", [*"1234567890"]),
+            "letters": ("Letters (Q-M)", [*_LETTERS]),
+            "fkeys": ("F1-F12", [f"f{i}" for i in range(1, 13)]),
+            "extra": ("F13-F24 (extra keys)", [f"f{i}" for i in range(13, 25)]),
+            "pad": ("Number pad (0-9)", [f"num {i}" for i in range(1, 10)] + ["num 0"])}
+
+
+def rule_keys(mods, keys):
+    """The list of hotkeys a rule makes, e.g. ('alt+shift', 'letters') -> alt+shift+q, ..."""
+    mods = [m for m in ("ctrl", "alt", "shift") if m in (mods or "").split("+")]
+    out = ["+".join([*mods, k]) for k in KEY_SETS.get(keys, KEY_SETS["both"])[1]]
+    if "shift" in mods and keys == "pad":
+        return []                                   # Windows turns Shift + pad into arrows, End, ...
+    return [k for k in out if not ("alt" in mods and "ctrl" not in mods and k.endswith("+f4"))]     # closes windows
+
+
+def key_list_warning(keys):
+    """What could go wrong with these hotkeys, in one line ('' = nothing)."""
+    ids = [i for i in map(combo_id, keys) if i]
+    typing = [k for k, i in zip(keys, map(combo_id, keys))
+              if i and not i[0] - {"shift"} and (0x30 <= i[1] <= 0x5A or 0x60 <= i[1] <= 0x6F
+                                                 or 0xBA <= i[1] <= 0xDE or i[1] in (0x20, 0x0D, 0x08, 0x09, 0x10D))]
+    if typing:
+        return f"Clips will also play while you type (e.g. {keyname(typing[0])}). Hold Ctrl or Alt to avoid that."
+    if any(m == {"ctrl"} and 0x41 <= vk <= 0x5A for m, vk in ids):
+        return "Ctrl + a letter is copy, paste, save... in most apps. Add Alt or Shift to avoid that."
+    if any(m == {"alt"} and 0x60 <= vk <= 0x69 for m, vk in ids):
+        return "Alt + number pad types symbols in Windows. Add Ctrl to avoid that."
+    try:
+        languages = _u32.GetKeyboardLayoutList(0, None)
+    except Exception:
+        languages = 1
+    if languages > 1 and any(m == {"alt", "shift"} for m, _ in ids):
+        return "Windows may switch your keyboard language on Alt+Shift. Add Ctrl if that bothers you."
+    return ""
+
+
 def same_key(a, b):
     if not a or not b:
         return False
@@ -2483,6 +2809,12 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.21": "• Choose which hotkeys new clips get: Settings → Hotkeys → Keys for new clips.\n"
+            "   Make a rule (like Alt+Shift+a letter), or record your own block of keys\n"
+            "   from a macro pad or a keyboard with extra keys\n"
+            "• Number pad keys can now be separate from the normal number keys\n"
+            "• Fixed: Ctrl+Alt+an arrow key (or End, Home...) could play a clip on Ctrl+Alt+a number\n"
+            "• Settings are sorted into tabs: Hotkeys, Recording and App",
     "1.20": "• Volume per clip: double-click a clip's Volume, or right-click → Volume...\n"
             "• Share with friends: select clips → right-click → Share with friends...\n"
             "   They drag the file onto their app (v1.20 or newer)\n"
@@ -2567,6 +2899,11 @@ def apply_dark_theme(root):
     s.configure("Treeview.Heading", background=C["panel_hi"], foreground=C["muted"], relief="flat",
                 font=("Segoe UI", 9, "bold"))
     s.map("Treeview.Heading", background=[("active", C["border"])])
+    s.configure("TNotebook", background=C["bg"], bordercolor=C["border"], tabmargins=0)
+    s.configure("TNotebook.Tab", background=C["panel"], foreground=C["muted"], padding=(16, 5),
+                bordercolor=C["border"], lightcolor=C["panel"])
+    s.map("TNotebook.Tab", background=[("selected", C["accent"]), ("active", C["panel_hi"])],
+          foreground=[("selected", "#ffffff"), ("active", C["fg"])], lightcolor=[("selected", C["accent"])])
     s.configure("TLabelframe", background=C["bg"], bordercolor=C["border"])
     s.configure("TLabelframe.Label", background=C["bg"], foreground=C["muted"])
     s.configure("TCheckbutton", background=C["bg"], indicatorbackground=C["panel"],

@@ -31,6 +31,8 @@ Every saved clip is:
 2. added to your Soundpad list automatically,
 3. given its own play hotkey, which plays it through Soundpad (speakers + mic).
 
+**Your own keys for new clips:** *Settings → Hotkeys → Keys for new clips*. Make a rule (Ctrl / Alt / Shift + numbers, letters, F-keys or the number pad), or click **Record my keys** and press a block of keys in the order you want. For a macro pad or extra keys, set them to send F13–F24 or combos like Ctrl+Alt+Shift+1 in the pad's own software first: a key that just sends "1" looks the same as the 1 on your keyboard.
+
 All keys can be rebound in **Settings** — click a key's button and press the combo you want. You can also set clip lengths, turn keys off, use one key to start *and* stop recording, and change the save folder.
 
 Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **Show in folder** or **Delete** (removes it from Soundpad and deletes the file). **Shift+click / Ctrl+click** (or **Ctrl+A**) to select several clips and delete them all at once.
@@ -53,7 +55,7 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 **Search:** type in the box above the list (**Ctrl+F**, Esc clears).
 **Drag & drop:** drag mp3 / wav / m4a / flac / wma files (or a folder) onto the window, or click **Import audio…**. They get a hotkey like any clip. (.ogg needs Microsoft's free *Web Media Extensions*.)
 
-**What to record** (Settings): *Everything you hear* (default), *Only this app* (e.g. just a game or `chrome.exe`), or *Everything except this app* (e.g. leave `Discord.exe` voices out of your clips). Needs Windows 10 (2004) or newer.
+**What to record** (*Settings → Recording*): *Everything you hear* (default), *Only this app* (e.g. just a game or `chrome.exe`), or *Everything except this app* (e.g. leave `Discord.exe` voices out of your clips). Needs Windows 10 (2004) or newer.
 
 **Tray:** closing the window keeps the app running in the tray (by the clock) so hotkeys keep working. Click the icon to open it; right-click → *Quit* to close it fully. Opening the app again also brings the window back. Can be turned off in Settings.
 
@@ -63,7 +65,7 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 
 **Delete** moves the .wav to the Recycle Bin. To get one back: restore it from the Recycle Bin, then drag it onto the app.
 
-**Sound meter:** the bar next to *Listening* moves when the app can hear your PC. If it stays at *nothing playing* while you hear sound, check *Settings → Speaker to record*.
+**Sound meter:** the bar next to *Listening* moves when the app can hear your PC. If it stays at *nothing playing* while you hear sound, check *Settings → Recording → Speaker to record*.
 
 **Volume per clip:** double-click a clip's *Volume* (or right-click → *Volume…*, also for several clips at once). The clip can't be turned up so far that it distorts, and *Back to 100%* always gives the exact original.
 
@@ -100,7 +102,7 @@ The current version is shown in the window title. You only need the full zip aga
 - **Hotkeys don't work while a game is focused** → right-click the exe → *Run as administrator*.
 - **"Nothing to save"** → nothing was playing on your PC in the last few seconds.
 - **"Soundpad: NOT running"** → open Soundpad from Steam (the app tries to start it for you).
-- It records your **Windows default speaker** and follows it when you switch. To always record one speaker, pick it in *Settings → What to record → Speaker to record*.
+- It records your **Windows default speaker** and follows it when you switch. To always record one speaker, pick it in *Settings → Recording → Speaker to record*.
 - Crash details are saved to `%APPDATA%\SoundpadRecorder\crash.log`.
 
 ---

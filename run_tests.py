@@ -53,6 +53,7 @@ def _isolate():
     globals()["fetch_latest_release"] = lambda *a, **k: (VERSION, "", "")
     globals()["move_to_recycle_bin"] = lambda p: (os.remove(p), True)[1]
     globals()["cleanup_stale_temp_dirs"] = lambda: None
+    fake["real_hotkeys"] = keyboard.add_hotkey, keyboard.remove_hotkey
     keyboard.add_hotkey = lambda k, fn, **kw: fake["keys"].__setitem__(k, fn) or k
     keyboard.remove_hotkey = lambda k: fake["keys"].pop(k, None)
     keyboard.unhook_all = lambda: None
@@ -264,6 +265,162 @@ def group_app(t):
     a = time.time()
     app.quit()
     t.ok("quits quickly", time.time() - a < 4, time.time() - a)
+
+
+def group_keys(t):
+    """Keys for new clips, the number pad, macro pads. Key presses are made up and handed to the
+    keyboard library directly: nothing is typed on this PC and the real keyboard isn't read."""
+    import keyboard
+    from keyboard import _winkeyboard as wk
+    s, fake = load()
+    lis = keyboard._listener
+    lis.start_if_necessary = lambda: None
+    lis.init()
+    # name: (scan code, virtual key, extended)
+    K = {"ctrl": (29, 0xA2, 0), "alt": (56, 0xA4, 0), "shift": (42, 0xA0, 0), "1": (2, 0x31, 0), "a": (30, 0x41, 0),
+         "pad1": (79, 0x61, 0), "end": (79, 0x23, 1), "padenter": (28, 0x0D, 1), "enter": (28, 0x0D, 0),
+         "padplus": (78, 0x6B, 0), "f13": (100, 0x7C, 0), "f24": (118, 0x87, 0), "f13soft": (0, 0x7C, 0),
+         "up": (72, 0x26, 1), "esc": (1, 0x1B, 0), "f1": (59, 0x70, 0), "f3": (61, 0x72, 0)}
+    held = []
+
+    def feed(k, kind):
+        sc, vk, ext = K[k]
+        names = list(wk.get_event_names(sc, vk, ext, tuple(m for m in held if m == "shift")))
+        e = keyboard.KeyboardEvent(kind, sc or -vk, name=names[0] if names else None,
+                                   is_keypad=(sc, vk, ext) in wk.keypad_keys)
+        lis.direct_callback(e)
+        while not lis.queue.empty():
+            e = lis.queue.get()
+            if lis.pre_process_event(e):
+                lis.invoke_handlers(e)
+
+    def press(*keys):
+        for k in keys:
+            held.append(k)
+            feed(k, "down")
+        for k in reversed(keys):
+            held.remove(k)
+            feed(k, "up")
+
+    clips = [{"path": f"C:\\x\\{i}.wav", "title": h, "hotkey": h} for i, h in enumerate(
+        ("ctrl+alt+1", "ctrl+alt+num 1", "ctrl+end", "ctrl+num 1", "f13", "f24", "alt+shift+a", "num enter", "ctrl+1", "ctrl+alt+8"))]
+    app, run = make_app(s, clips=clips)
+    run(0.3)
+    names, hits = {c["path"]: c["title"] for c in clips}, []
+    app.play_path = lambda p: hits.append(names[p])
+    fakes = keyboard.add_hotkey, keyboard.remove_hotkey
+    keyboard.add_hotkey, keyboard.remove_hotkey = fake["real_hotkeys"]
+    app.register_hotkeys()
+    t.ok("every kind of key can be set", not app.bind_errors, app.bind_errors)
+
+    def played(*keys):
+        hits.clear()
+        press(*keys)
+        time.sleep(0.05)
+        return sorted(hits)
+    for keys, want in ((("ctrl", "alt", "1"), ["ctrl+alt+1"]), (("ctrl", "alt", "pad1"), ["ctrl+alt+num 1"]),
+                       (("ctrl", "pad1"), ["ctrl+num 1"]), (("ctrl", "end"), ["ctrl+end"]), (("ctrl", "1"), ["ctrl+1"]),
+                       (("f13",), ["f13"]), (("f13soft",), ["f13"]), (("f24",), ["f24"]),
+                       (("alt", "shift", "a"), ["alt+shift+a"]), (("padenter",), ["num enter"]), (("enter",), []), (("ctrl", "alt", "up"), []),
+                       (("pad1",), []), (("a",), [])):
+        got = played(*keys)
+        t.ok(f"{'+'.join(keys)} plays {want[0] if want else 'nothing'}", got == want, got)
+    del clips[1]
+    app.st["clips"][:] = clips
+    app.register_hotkeys()
+    t.ok("without a pad hotkey, ctrl+alt+1 works on the pad too", played("ctrl", "alt", "pad1") == ["ctrl+alt+1"], hits)
+
+    for keys, want in ((("ctrl", "alt", "pad1"), "ctrl+alt+num 1"), (("shift", "1"), "shift+1"), (("esc",), None),
+                       (("alt", "shift", "a"), "alt+shift+a"), (("padplus",), "num plus"), (("f13soft",), "f13")):
+        got = []
+        app.capture_combo(got.append)
+        press(*keys)
+        run(2, lambda: bool(got))
+        t.ok(f"Set hotkey reads {'+'.join(keys)}", got == [want], got)
+
+    # rules
+    t.ok("rule: alt + letters", s.rule_keys("alt", "letters")[:3] == ["alt+q", "alt+w", "alt+e"])
+    t.ok("rule: default is the old list", s.rule_keys(s.DEFAULTS["pool_mods"], s.DEFAULTS["pool_keys"]) == s.DEFAULTS["hotkey_pool"])
+    t.ok("rule: never Alt+F4", "alt+f4" not in s.rule_keys("alt", "fkeys") and "alt+shift+f4" not in s.rule_keys("alt+shift", "fkeys"))
+    t.ok("every rule key is usable", all(s.combo_id(k) for m in ("", "ctrl", "ctrl+alt+shift") for r in s.KEY_SETS
+                                         for k in s.rule_keys(m, r)))
+    t.ok("warns about plain letters, not about F13 or ctrl+alt", bool(s.key_list_warning(["a"])) and bool(s.key_list_warning(["num 1"]))
+         and not s.key_list_warning(["f13"]) and not s.key_list_warning(["ctrl+alt+a"]))
+
+    # the Settings window
+    def find(w, cls, text=None):
+        out = []
+        for x in w.winfo_children():
+            if isinstance(x, cls) and (text is None or str(x.cget("text")).startswith(text)):
+                out.append(x)
+            out += find(x, cls, text)
+        return out
+
+    def settings():
+        app.change_keys()
+        run(0.3)
+        return [w for w in app.root.winfo_children() if isinstance(w, s.tk.Toplevel) and w.winfo_viewable()][-1]
+    app.st["clips"][:] = [{"path": f"C:\\x\\{i}.wav", "title": str(i), "hotkey": h}
+                          for i, h in enumerate(("ctrl+alt+2", None, "ctrl+alt+1", "ctrl+alt+3"))]
+    w = settings()
+    find(w, s.ttk.Radiobutton, "Use my own keys")[0].invoke()
+    fake["msgs"].clear()
+    find(w, s.ttk.Button, "Save")[0].invoke()
+    t.ok("won't save an empty list", bool(w.winfo_exists()) and "empty" in str(fake["msgs"]), fake["msgs"])
+    find(w, s.ttk.Button, "Record my keys")[0].invoke()
+    for k in (("f13",), ("f24",), ("f13",), ("ctrl", "shift", "1"), ("f1",)):       # f13 twice counts once
+        press(*k)
+    # a pad that presses the next key before letting go of the last
+    feed("f3", "down"); feed("a", "down"); feed("a", "down"); feed("f3", "up"); feed("a", "up")
+    run(0.3)
+    lst = find(w, s.tk.Listbox)[0]
+    want = ["F13", "F24", "CTRL+SHIFT+1", "F1", "F3", "A"]
+    t.ok("records a block of keys in order", list(lst.get(0, "end")) == want, lst.get(0, "end"))
+    press("esc")
+    run(0.2)
+    press("f24", "1")
+    run(0.2)
+    t.ok("Esc stops recording", lst.size() == 6 and bool(find(w, s.ttk.Button, "Record my keys")))
+    lst.selection_set(3, 5)
+    find(w, s.ttk.Button, "Remove selected")[0].invoke()
+    t.ok("remove keys", list(lst.get(0, "end")) == want[:3], lst.get(0, "end"))
+    find(w, s.ttk.Button, "Save")[0].invoke()
+    run(0.3)
+    t.ok("block saved, clips untouched", app.st["hotkey_pool"] == ["f13", "f24", "ctrl+shift+1"] and app.st["pool_mode"] == "block"
+         and [c["hotkey"] for c in app.st["clips"]] == ["ctrl+alt+2", None, "ctrl+alt+1", "ctrl+alt+3"], app.st["clips"])
+    t.ok("next clip gets the first key", app.next_free_hotkey() == "f13", app.next_free_hotkey())
+    app.st["clips"][3]["hotkey"] = "f13"
+    t.ok("used keys are skipped", app.next_free_hotkey() == "f24")
+    app.st["clips"][3]["hotkey"] = "ctrl+alt+3"
+    app.st["clips"].append({"path": "C:\\x\\9.wav", "title": "9", "hotkey": "ctrl+alt+4"})
+    w = settings()
+    t.ok("Settings remembers the block", find(w, s.tk.Listbox)[0].size() == 3)
+    find(w, s.ttk.Checkbutton, "Also move")[0].invoke()
+    fake["answer"], n = False, len(fake["msgs"])
+    find(w, s.ttk.Button, "Save")[0].invoke()
+    t.ok("moving clips asks first", bool(w.winfo_exists()) and app.st["clips"][0]["hotkey"] == "ctrl+alt+2" and len(fake["msgs"]) > n)
+    fake["answer"] = True
+    find(w, s.ttk.Button, "Save")[0].invoke()
+    run(0.3)
+    t.ok("clips move in order, the extra one keeps its key", [c["hotkey"] for c in app.st["clips"]] ==
+         ["f24", None, "f13", "ctrl+shift+1", "ctrl+alt+4"], [c["hotkey"] for c in app.st["clips"]])
+    t.ok("no free key left -> none", app.next_free_hotkey() is None)
+    w = settings()
+    nb = find(w, s.ttk.Notebook)[0]
+    t.ok("three tabs", [nb.tab(i, "text") for i in nb.tabs()] == ["Hotkeys", "Recording", "App"])
+    spin = find(w, s.ttk.Spinbox)[0]
+    spin.set("33")
+    find(w, s.ttk.Button, "Reset this tab")[0].invoke()
+    t.ok("reset only touches the open tab", spin.get() == "33")
+    find(w, s.ttk.Button, "Save")[0].invoke()
+    run(0.3)
+    t.ok("reset tab goes back to ctrl+alt", app.st["hotkey_pool"] == s.DEFAULTS["hotkey_pool"] and app.st["clip_a_seconds"] == 33
+         and len(app.st["pool_block"]) == 3, app.st["hotkey_pool"][:3])
+    # (app.quit unhooks through the library, so give it the pretend one back)
+    app.pause_hotkeys()
+    keyboard.add_hotkey, keyboard.remove_hotkey = fakes
+    t.ok("no error boxes", not [m for m in fake["msgs"] if m[0] == "showerror"], fake["msgs"])
+    app.quit()
 
 
 def group_settings(t):
