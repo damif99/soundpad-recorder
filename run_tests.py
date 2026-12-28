@@ -718,7 +718,20 @@ def group_editor(t):
     s.write_wav16(p, noise(2, 1, 3000), 48000)
     app, run = make_app(s, clips=[{"path": p, "title": "e", "hotkey": None}])
     run(0.3)
+    import ctypes
+
+    def walk(w):
+        yield w
+        for x in w.winfo_children():
+            yield from walk(x)
+    a = time.time()
     ed = s.ClipEditor(app, 0)
+    took = time.time() - a
+    left = [str(w) for w in walk(ed.win) if ctypes.windll.user32.GetUpdateRect(ctypes.c_void_p(w.winfo_id()), None, 0)]
+    c = ctypes.c_int(0)
+    ctypes.windll.dwmapi.DwmGetWindowAttribute(ctypes.c_void_p(s._u32.GetParent(s.c_void_p(ed.win.winfo_id()))), 14,
+                                               ctypes.byref(c), 4)
+    cloaked = c.value & 1                                       # 1 = hidden by the app itself
     ed.player.play = lambda *a, **k: None                       # silent
     run(0.4)
 
@@ -727,6 +740,7 @@ def group_editor(t):
         w.event_generate("<B1-Motion>", x=int(x2), y=y)
         w.event_generate("<ButtonRelease-1>", x=int(x2), y=y)
         app.root.update()
+    t.ok("opens fully drawn and quickly", not left and cloaked == 0 and took < 0.6, (left, cloaked, took))
     t.ok("waveform fills the window", ed.win.winfo_width() - ed.cv.winfo_width() <= 34,
          (ed.win.winfo_width(), ed.cv.winfo_width()))
     t.ok("editor fits the screen", ed.win.winfo_height() < min(700, ed.win.winfo_screenheight()), ed.win.winfo_height())

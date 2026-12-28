@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.23"        # bump this before running make_update.py
+VERSION = "1.23.1"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -532,8 +532,7 @@ class App:
         x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - win.winfo_reqwidth()) // 2)
         y = self.root.winfo_rooty() + 80
         win.geometry(f"+{x}+{y}")
-        dark_titlebar(win)
-        win.deiconify()
+        show_ready(win)
         btn.focus_set()
 
     def script_version_notice(self):
@@ -1075,9 +1074,8 @@ class App:
         win.protocol("WM_DELETE_WINDOW", close)
         win.bind("<Escape>", lambda e: close())
         win.bind("<Return>", lambda e: save())
-        dark_titlebar(win)
         win.geometry(f"+{self.root.winfo_rootx() + 60}+{self.root.winfo_rooty() + 120}")
-        win.deiconify()
+        show_ready(win)
         win.focus_set()
 
     def set_volumes(self, clips, pct):
@@ -1180,8 +1178,7 @@ class App:
         ttk.Button(row, text="Add", style="Accent.TButton", command=ok).pack(side="right", padx=6)
         win.bind("<Return>", ok)
         win.bind("<Escape>", lambda e: win.destroy())
-        dark_titlebar(win)
-        win.deiconify()
+        show_ready(win)
         ent.focus_set()
 
     # ------------------------------------------------------------ sharing
@@ -1650,8 +1647,7 @@ class App:
         win.title("Set hotkey")
         win.geometry("300x90")
         tk.Label(win, text="Press the new key combo now...\n(Esc to cancel)", font=(UI_FONT, 11)).pack(expand=True)
-        dark_titlebar(win)
-        win.deiconify()
+        show_ready(win)
 
         def apply(combo):
             win.destroy()
@@ -2255,8 +2251,7 @@ class App:
         win.protocol("WM_DELETE_WINDOW", close)
         refresh_buttons()
         show_pool()
-        dark_titlebar(win)
-        win.deiconify()
+        show_ready(win)
 
     # ------------------------------------------------------------- tray
     def on_close(self):
@@ -2308,8 +2303,7 @@ class App:
         ttk.Button(row, text="Rename", style="Accent.TButton", command=ok).pack(side="right", padx=6)
         win.bind("<Return>", ok)
         win.bind("<Escape>", lambda e: win.destroy())
-        dark_titlebar(win)
-        win.deiconify()
+        show_ready(win)
         ent.focus_set()
         ent.select_range(0, "end")
 
@@ -2860,6 +2854,8 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.23.1": "• Fixed: the clip editor opened with white boxes that filled in slowly.\n"
+              "   Windows now appear all at once, fully drawn",
     "1.23": "• New look for the clip editor: a bigger waveform, and effects sorted into\n"
             "   Audio, Voice and Creative\n"
             "• Cleaner buttons, tick boxes and sliders everywhere\n"
@@ -2984,7 +2980,9 @@ def rounded_style(root, s, k):
     def px(n):
         return max(1, round(n * k))
 
-    def box(name, fill, border, size=24, r=6, mark=None):
+    # Windows repeats the middle of these images to fill a button or card. Keep the middle big:
+    # with a small one a card takes thousands of copies, and drawing it a quarter of a second.
+    def box(name, fill, border, size=96, r=6, mark=None):
         art[name] = draw_shape(root, px(size), px(size), px(r), fill, border, mark)
         return art[name]
     for style, fill, hover, down, line in (("TButton", C["panel"], C["panel_hi"], C["border"], C["border"]),
@@ -2996,11 +2994,11 @@ def rounded_style(root, s, k):
                          ("pressed", box(style + "down", down, line)),
                          ("active", box(style + "hover", hover, line)),
                          ("focus", box(style + "focus", fill, C["fg"])),
-                         border=px(8), padding=0, sticky="nswe")
+                         border=px(8), padding=0, sticky="nswe", width=px(24), height=px(24))
         s.layout(style, [(el, {"sticky": "nswe", "children": [
             ("Button.padding", {"sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]})]})])
-    s.element_create("Round.card", "image", box("card", C["panel"], C["border"], r=8), border=px(10), padding=0,
-                     sticky="nswe")
+    s.element_create("Round.card", "image", box("card", C["panel"], C["border"], 160, 8), border=px(10),
+                     padding=0, sticky="nswe", width=px(24), height=px(24))
     s.layout("Card.TFrame", [("Round.card", {"sticky": "nswe"})])
     for kind, r, mark in (("check", 4, "tick"), ("radio", 8, "dot")):
         el = f"Round.{kind}"
@@ -3157,6 +3155,25 @@ def dark_titlebar(win):
                 break
     except Exception:
         pass
+
+
+def show_ready(win):
+    """Show a window that was built hidden, once everything in it is drawn (no white boxes filling in)."""
+    dark_titlebar(win)
+
+    def cloak(on):                              # DWMWA_CLOAK: open and drawing, but not on screen yet
+        try:
+            v = ctypes.c_int(on)
+            return ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 13, ctypes.byref(v), 4) == 0
+        except Exception:
+            return False
+    hwnd = _u32.GetParent(c_void_p(win.winfo_id()))
+    cloak(1)
+    try:
+        win.deiconify()
+        win.update()
+    finally:
+        cloak(0)
 
 
 def desktop_dir():
@@ -4322,8 +4339,9 @@ class ClipEditor:
 
         self.update_restore_btn()
         self.on_fx()
-        dark_titlebar(win)
-        win.deiconify()
+        show_ready(win)
+        if not win.winfo_exists():
+            return
         self.cv.focus_set()
         self.tick()
 
