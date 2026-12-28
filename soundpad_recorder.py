@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.24"        # bump this before running make_update.py
+VERSION = "1.24.1"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -688,7 +688,8 @@ class App:
         m.add_command(label="Create desktop shortcut", command=self.create_desktop_shortcut)
         m.add_command(label="Open project page", command=lambda: __import__("webbrowser").open(
             f"https://github.com/{GITHUB_REPO}"))
-        m.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+        PopupMenu(m, button.winfo_rootx() + button.winfo_width(), button.winfo_rooty() + button.winfo_height() + 4,
+                  right=True)
 
     def create_desktop_shortcut(self):
         if not getattr(sys, "frozen", False):
@@ -966,7 +967,7 @@ class App:
                 self.tree.selection_set(row)
             self.tree.focus(row)
             self.update_selection_ui()
-            self.menu.tk_popup(e.x_root, e.y_root)
+            PopupMenu(self.menu, e.x_root, e.y_root)
         self.tree.bind("<Button-3>", popup)
 
     def on_double_click(self, e):
@@ -2916,6 +2917,7 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.24.1": "• The More menu and the right-click menu now match the rest of the app",
     "1.24": "• New look for the main window: clearer status, more room for clip names\n"
             "• Settings: cleaner tabs, and the next hotkeys are shown as keys\n"
             "• The update bar isn't yellow any more: yellow is only for favorites",
@@ -3293,6 +3295,240 @@ def show_ready(win):
         win.update()
     finally:
         cloak(0)
+
+
+def work_area(x, y):
+    """(left, top, right, bottom) of the usable part of the monitor at this point."""
+    try:
+        dll = ctypes.WinDLL("user32")
+        dll.MonitorFromPoint.restype, dll.MonitorFromPoint.argtypes = c_void_p, [c_longlong, c_uint]
+        dll.GetMonitorInfoW.argtypes = [c_void_p, c_void_p]
+        info = (c_long * 10)(40)
+        mon = dll.MonitorFromPoint((int(y) << 32) | (int(x) & 0xFFFFFFFF), 2)
+        if dll.GetMonitorInfoW(mon, info):
+            return tuple(info[5:9])
+    except Exception:
+        pass
+    return None
+
+
+class PopupMenu:
+    """Shows a tk.Menu in the app's own style. (Windows draws tk menus itself, with a light border.)
+    The tk.Menu stays the source of labels, states and commands."""
+
+    def __init__(self, menu, x, y, right=False, parent=None):
+        self.menu, self.parent, self.child, self.hot, self.timer = menu, parent, None, None, None
+        self.top = parent.top if parent else self
+        if menu.cget("postcommand"):
+            menu.tk.call(menu.cget("postcommand"))
+        root = menu._root()
+        k = root.ui_scale
+        if not parent:
+            old = getattr(root, "popup", None)
+            if old:
+                old.close()
+            root.popup, self.current, self.before = self, self, root.focus_get()
+        self.win = win = tk.Toplevel(parent.win if parent else root)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+
+        # ---- the rows
+        font, pad, row, sep = (UI_FONT, 9), round(5 * k), round(28 * k), round(9 * k)
+        wide = lambda text: int(menu.tk.call("font", "measure", font, text))
+        self.rows, y0, need = [], pad, 0                      # rows: (menu index, kind, enabled, top)
+        last = menu.index("end")
+        entries = []
+        for i in range(0 if last is None else last + 1):
+            kind = menu.type(i)
+            if kind == "separator":
+                entries.append((None, y0))
+                y0 += sep
+                continue
+            label, _, keys = menu.entrycget(i, "label").partition("   ")            # "Rename...   F2"
+            ticked = kind == "checkbutton" and str(menu.getvar(str(menu.entrycget(i, "variable")))) in ("1", "True", "true")
+            entries.append(((label, keys.strip(), ticked, kind), y0))
+            self.rows.append((i, kind, str(menu.entrycget(i, "state")) != "disabled", y0))
+            need = max(need, wide(label) + (wide(keys) + round(24 * k) if keys or kind == "cascade" else 0))
+            y0 += row
+        self.row, self.h = row, y0 + pad
+        tick = round(20 * k) if any(r[1] == "checkbutton" for r in self.rows) else 0
+        self.w = max(round(170 * k), need + tick + round(36 * k))
+
+        # ---- where it goes: always completely on screen
+        l, t, r, b = work_area(x, y) or (0, 0, root.winfo_screenwidth(), root.winfo_screenheight())
+        shown = min(self.h, b - t - 16)                       # very long: the mouse wheel scrolls it
+        if right:
+            x -= self.w
+        if x + self.w > r:
+            x = (parent.win.winfo_rootx() - self.w + 4) if parent else r - self.w
+        if y + shown > b:
+            y = max(t, (b if parent else min(y, b)) - shown)
+        self.cv = cv = tk.Canvas(win, width=self.w, height=shown, bg=C["panel"], highlightthickness=0,
+                                 scrollregion=(0, 0, self.w, self.h), yscrollincrement=row)
+        cv.pack()
+        win.geometry(f"{self.w}x{shown}+{int(max(l, x))}+{int(y)}")
+        self.glow = draw_shape(root, self.w - 2 * pad, row, round(5 * k), C["border"])
+        self.hi = cv.create_image(pad, -100, image=self.glow, anchor="nw")
+        for item, top in entries:
+            if item is None:
+                cv.create_line(pad * 2, top + sep // 2, self.w - pad * 2, top + sep // 2, fill=C["border"])
+                continue
+            label, keys, ticked, kind = item
+            on = next(r[2] for r in self.rows if r[3] == top)
+            mid, ink = top + row // 2, C["fg"] if on else C["track"]
+            cv.create_text(pad * 3 + tick, mid, text=label, anchor="w", font=font, fill=ink)
+            if ticked:
+                cv.create_text(pad * 3, mid, text="✓", anchor="w", font=font, fill=C["accent_hi"])
+            if keys or kind == "cascade":
+                cv.create_text(self.w - pad * 3, mid, text=keys or "›", anchor="e", font=font,
+                               fill=C["muted"] if on else C["track"])
+        cv.bind("<Motion>", self.on_move)
+        cv.bind("<Leave>", lambda e: None if self.child else self.light(None))
+        cv.bind("<ButtonRelease-1>", self.on_click)
+        if self.h > shown:
+            cv.bind("<MouseWheel>", lambda e: (cv.yview_scroll(-1 if e.delta > 0 else 1, "units"), self.on_move(e)))
+        self.round_corners()
+        show_ready(win)
+        if not parent and win.winfo_exists():
+            win.grab_set()                                    # clicks elsewhere in the app come here: close
+            win.focus_force()
+            win.bind("<Button>", self.on_press)
+            win.bind("<Key>", self.on_key)
+            win.bind("<FocusOut>", lambda e: win.after(60, self.check_focus))
+
+    def round_corners(self):
+        """Windows 11: rounded with a thin border. Windows 10: just the border."""
+        ok = False
+        try:
+            self.win.update_idletasks()
+            hwnd = c_void_p(_u32.GetParent(c_void_p(self.win.winfo_id())))
+            r, g, b = (int(C["track"][i:i + 2], 16) for i in (1, 3, 5))
+            setattrib = ctypes.windll.dwmapi.DwmSetWindowAttribute
+            ok = setattrib(hwnd, 33, byref(c_int(2)), 4) == 0             # DWMWA_WINDOW_CORNER_PREFERENCE
+            setattrib(hwnd, 34, byref(c_int(r | g << 8 | b << 16)), 4)    # DWMWA_BORDER_COLOR
+        except Exception:
+            pass
+        if not ok:
+            self.cv.create_rectangle(0, 0, self.w - 1, self.h - 1, outline=C["track"])
+
+    # ---- mouse
+    def row_at(self, y):
+        y = self.cv.canvasy(y)
+        return next((n for n, r in enumerate(self.rows) if r[3] <= y < r[3] + self.row), None)
+
+    def on_move(self, e):
+        self.top.current = self
+        n = self.row_at(e.y) if 0 <= e.x < self.w else None
+        if n != self.hot:
+            self.light(n)
+            if self.timer:
+                self.win.after_cancel(self.timer)
+            self.timer = self.win.after(180, self.hover_done)
+
+    def hover_done(self):
+        """The mouse rested on a row: open its submenu, or close another row's."""
+        self.timer = None
+        if self.top.current is self and self.hot is not None:
+            if self.rows[self.hot][1] == "cascade":
+                self.open_child()
+            else:
+                self.close_child()
+
+    def on_click(self, e):
+        if self.hot is not None and self.row_at(e.y) == self.hot:
+            self.run(self.hot)
+
+    def on_press(self, e):
+        p = self.top
+        while p:
+            w = p.win
+            if w.winfo_exists() and (0 <= e.x_root - w.winfo_rootx() < w.winfo_width()
+                                     and 0 <= e.y_root - w.winfo_rooty() < w.winfo_height()):
+                return
+            p = p.child
+        self.top.close()
+
+    def check_focus(self):
+        try:
+            gone = self.win.winfo_exists() and self.win.focus_displayof() is None    # another program is in front
+        except Exception:
+            gone = True
+        if gone:
+            self.close()
+
+    # ---- keyboard
+    def on_key(self, e):
+        m = self.top.current
+        if e.keysym in ("Down", "Up", "Tab"):
+            able = [n for n, r in enumerate(m.rows) if r[2]]
+            if able:
+                step = -1 if e.keysym == "Up" else 1
+                m.light(able[(able.index(m.hot) + step) % len(able)] if m.hot in able else able[0 if step > 0 else -1])
+        elif e.keysym in ("Return", "space") and m.hot is not None:
+            m.run(m.hot, by_key=True)
+        elif e.keysym == "Right" and m.hot is not None and m.rows[m.hot][1] == "cascade":
+            m.run(m.hot, by_key=True)
+        elif e.keysym in ("Left", "Escape") and m.parent:
+            self.top.current = m.parent
+            m.parent.close_child()
+        elif e.keysym == "Escape":
+            self.top.close()
+        return "break"
+
+    # ---- doing it
+    def light(self, n):
+        self.hot = n if n is not None and self.rows[n][2] else None
+        x = self.cv.coords(self.hi)[0]
+        self.cv.coords(self.hi, x, self.rows[self.hot][3] if self.hot is not None else -100)
+        if self.hot is not None and self.h > self.cv.winfo_height():          # keep it in view (long menus)
+            top = self.rows[self.hot][3]
+            if top < self.cv.canvasy(0) or top + self.row > self.cv.canvasy(self.cv.winfo_height()):
+                self.cv.yview_moveto(max(0, top - self.row) / self.h)
+
+    def open_child(self):
+        i, top = self.rows[self.hot][0], self.rows[self.hot][3]
+        if self.child and self.child.index == i:
+            return self.child
+        self.close_child()
+        sub = self.menu.nametowidget(self.menu.entrycget(i, "menu"))
+        self.child = PopupMenu(sub, self.win.winfo_rootx() + self.w - 4,
+                               self.win.winfo_rooty() + int(top - self.cv.canvasy(0)) - self.rows[0][3], parent=self)
+        self.child.index = i
+        return self.child
+
+    def close_child(self):
+        if self.child:
+            self.child.close_child()
+            self.child.win.destroy()
+            self.child = None
+
+    def run(self, n, by_key=False):
+        i, kind, enabled, _ = self.rows[n]
+        if not enabled:
+            return
+        if kind == "cascade":
+            child = self.open_child()
+            if by_key:
+                self.top.current = child
+                child.light(0)
+            return
+        self.top.close()
+        self.menu.invoke(i)
+
+    def close(self):
+        root = self.menu._root()
+        if getattr(root, "popup", None) is self:
+            root.popup = None
+        self.close_child()
+        if self.win.winfo_exists():
+            had_focus = self.win.focus_displayof() is not None
+            self.win.destroy()
+            try:
+                if had_focus and self.before:
+                    self.before.focus_force()
+            except Exception:
+                pass
 
 
 def desktop_dir():

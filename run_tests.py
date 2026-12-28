@@ -706,6 +706,80 @@ def group_list(t):
     for col in app.SORT_LABELS:
         app.sort_by(col)
 
+    # the menus
+    def pop():
+        return getattr(app.root, "popup", None)
+
+    def mouse(p, label, click=True):
+        n = next(n for n, r in enumerate(p.rows) if p.menu.entrycget(r[0], "label").startswith(label))
+        y = p.rows[n][3] + p.row // 2
+        e = type("E", (), {"x": 30, "y": y})          # (Tk drops made-up mouse events while a menu is open)
+        p.on_move(e)
+        if click:
+            p.on_click(e)
+
+    def key(*names):
+        for k in names:
+            pop().on_key(type("E", (), {"keysym": k}))
+    more_btn = next(w for f in app.root.winfo_children() for w in f.winfo_children()
+                    if isinstance(w, s.ttk.Button) and "More" in str(w.cget("text")))
+    more_btn.invoke()
+    run(0.2)
+    w = pop().win
+    l, top_, r_, b_ = s.work_area(w.winfo_rootx(), w.winfo_rooty())
+    t.ok("More menu opens on screen, under its button", w.winfo_viewable() and w.winfo_rootx() >= l
+         and w.winfo_rootx() + w.winfo_width() <= r_ and w.winfo_rooty() >= more_btn.winfo_rooty() + more_btn.winfo_height(),
+         w.geometry())
+    called, app.check_online = [], lambda silent: called.append(silent)
+    mouse(pop(), "Check for updates")
+    t.ok("clicking an entry runs it and closes the menu", called == [False] and pop() is None, called)
+    del app.check_online
+    more_btn.invoke()
+    run(0.1)
+    pop().on_press(type("E", (), {"x_root": -5000, "y_root": -5000}))
+    t.ok("clicking elsewhere closes it", pop() is None)
+
+    app.tree.selection_set("0")
+    app.root.update()
+    x, y, _, _ = app.tree.bbox("0", "title")
+    app.tree.event_generate("<Button-3>", x=x + 5, y=y + 5)
+    run(0.2)
+    t.ok("right-click opens the clip menu", pop() and len(pop().rows) == 11, pop())
+    mouse(pop(), "Tags", click=False)
+    t.ok("resting on Tags opens its submenu", run(2, lambda: pop().child is not None))
+    sub = pop().child
+    ticks = [sub.cv.itemcget(i, "text") for i in sub.cv.find_all() if sub.cv.type(i) == "text"].count("✓")
+    t.ok("submenu lists the tags and ticks this clip's", len(sub.rows) == len(app.all_tags()) + 1
+         and ticks == len(c[0]["tags"]), (ticks, c[0]["tags"]))
+    mouse(sub, "Games")
+    t.ok("ticking a tag works", "Games" in c[0]["tags"] and pop() is None, c[0]["tags"])
+    s.PopupMenu(app.menu, 100, 100)
+    app.root.update()
+    key(*["Down"] * 7, "Right", "Down")
+    names = [pop().current.menu.entrycget(pop().current.rows[pop().current.hot][0], "label")]
+    key("Up", "Return")
+    t.ok("arrow keys and Enter work", names == ["Loud ones"] and "Games" not in c[0]["tags"] and pop() is None, (names, c[0]["tags"]))
+    s.PopupMenu(app.menu, 100, 100)
+    key(*["Down"] * 7, "Right", "Escape", "Escape")
+    t.ok("Esc closes the submenu, then the menu", pop() is None)
+    app.tree.selection_set("0", "1")
+    app.update_selection_ui()
+    s.PopupMenu(app.menu, 99999, 99999)
+    w = pop().win
+    l, top_, r_, b_ = s.work_area(w.winfo_rootx(), w.winfo_rooty())
+    t.ok("stays on screen in the corner", w.winfo_rootx() + w.winfo_width() <= r_ and w.winfo_rooty() + w.winfo_height() <= b_, w.geometry())
+    mouse(pop(), "Rename")
+    t.ok("greyed-out entries do nothing", pop() is not None)
+    pop().close()
+    app.tag_clips(c, [f"tag {i}" for i in range(80)])
+    s.PopupMenu(app.menu, 100, 100)
+    key(*["Down"] * 3, "Right", "Up")
+    sub = pop().current
+    t.ok("a very long tag list fits and scrolls", sub.menu is app.tag_menu and sub.win.winfo_height() < app.root.winfo_screenheight()
+         and sub.cv.canvasy(sub.win.winfo_height()) >= sub.rows[-1][3] + sub.row, sub.win.geometry())
+    pop().close()
+    app.tag_clips(c, [f"tag {i}" for i in range(80)], on=False)
+
     # share with a friend: pack -> dropped onto another list
     s.set_clip_volume(a, 50)
     a["fav"] = True
