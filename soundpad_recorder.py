@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.22"        # bump this before running make_update.py
+VERSION = "1.23"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -510,7 +510,7 @@ class App:
         win.transient(self.root)
         self.whats_new_win = win
         ttk.Label(win, text=f"Updated to v{v}" if total == 1 else f"New in v{v}",
-                  font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=18, pady=(14, 6))
+                  font=(UI_HEAD, 13, "bold")).pack(anchor="w", padx=18, pady=(14, 6))
         ttk.Label(win, text=CHANGELOG[v], justify="left", wraplength=700).pack(anchor="w", padx=18)
         row = ttk.Frame(win)
         row.pack(fill="x", padx=18, pady=(14, 14))
@@ -635,13 +635,13 @@ class App:
             w.destroy()
         if url:
             tk.Label(b, text=f"⬆  Update v{ver} is available", bg=C["banner_bg"], fg=C["banner_fg"],
-                     font=("Segoe UI", 10, "bold")).pack(side="left", padx=(8, 12))
+                     font=(UI_FONT, 10, "bold")).pack(side="left", padx=(8, 12))
             self.install_btn = ttk.Button(b, text="Install now", style="Accent.TButton",
                                           command=lambda: self.install_online(ver, url))
             self.install_btn.pack(side="left")
         else:
             tk.Label(b, text=f"⬆  v{ver} is available - this one needs a full download", bg=C["banner_bg"], fg=C["banner_fg"],
-                     font=("Segoe UI", 10, "bold")).pack(side="left", padx=(8, 12))
+                     font=(UI_FONT, 10, "bold")).pack(side="left", padx=(8, 12))
             ttk.Button(b, text="Download", command=lambda: webbrowser.open(page)).pack(side="left")
         ttk.Button(b, text="What's new", command=lambda: webbrowser.open(page)).pack(side="left", padx=4)
         ttk.Button(b, text="Later", command=b.pack_forget).pack(side="right", padx=8)
@@ -827,7 +827,7 @@ class App:
         self.status = tk.StringVar(value="Starting...")
         self.listen = tk.StringVar(value="")
         self.sp_status = tk.StringVar(value="Soundpad: checking...")
-        self.status_lbl = tk.Label(top, textvariable=self.status, font=("Segoe UI", 13, "bold"),
+        self.status_lbl = tk.Label(top, textvariable=self.status, font=(UI_HEAD, 13, "bold"),
                                    bg=C["bg"], fg=C["fg"])
         self.status_lbl.pack(side="left")
         ttk.Label(top, textvariable=self.sp_status, foreground=C["muted"]).pack(side="right")
@@ -895,7 +895,7 @@ class App:
         self.tree.column("hotkey", width=fit("ctrl+alt+0  ⚠ Soundpad"), anchor="center")
         self.tree.column("tags", width=fit("x" * 14), anchor="w")
         self.col_widths = {c: self.tree.column(c, "width") for c in cols}
-        self.tree.tag_configure("fav", foreground=C["banner_fg"])
+        self.tree.tag_configure("fav", foreground=C["fav"])
         self.update_headings()
 
         def star_click(e):   # clicking the ★ cell toggles favorite without changing the selection
@@ -909,7 +909,7 @@ class App:
         self.tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")               # first, so wide columns can't push it out
         self.tree.pack(side="left", fill="both", expand=True)
-        self.empty_lbl = tk.Label(self.tree, bg=C["panel"], fg=C["muted"], justify="center", font=("Segoe UI", 11),
+        self.empty_lbl = tk.Label(self.tree, bg=C["panel"], fg=C["muted"], justify="center", font=(UI_FONT, 11),
                                   text="No clips yet\n\nPress a record key while something is playing,\n"
                                        "or drag audio files (or a folder) here")
         self.tree.bind("<Double-1>", self.on_double_click)
@@ -1041,7 +1041,7 @@ class App:
         vol = tk.DoubleVar(value=min(top, now.pop() if len(now) == 1 else 100))
         pct = ttk.Label(row, width=6, anchor="e")
         show = lambda *a: pct.config(text=f"{round(vol.get())}%")
-        ttk.Scale(row, from_=5, to=top, variable=vol, length=320, command=show).pack(side="left")
+        Slider(row, from_=5, to=top, variable=vol, length=320, command=show).pack(side="left")
         pct.pack(side="left", padx=(8, 0))
         show()
         ttk.Label(win, foreground=C["muted"], justify="left", text=(
@@ -1649,7 +1649,7 @@ class App:
         win.withdraw()
         win.title("Set hotkey")
         win.geometry("300x90")
-        tk.Label(win, text="Press the new key combo now...\n(Esc to cancel)", font=("Segoe UI", 11)).pack(expand=True)
+        tk.Label(win, text="Press the new key combo now...\n(Esc to cancel)", font=(UI_FONT, 11)).pack(expand=True)
         dark_titlebar(win)
         win.deiconify()
 
@@ -2860,6 +2860,10 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.23": "• New look for the clip editor: a bigger waveform, and effects sorted into\n"
+            "   Audio, Voice and Creative\n"
+            "• Cleaner buttons, tick boxes and sliders everywhere\n"
+            "• Windows 11: the modern Segoe UI Variable font",
     "1.22": "• Keys for new clips: the keys you hold are now two boxes you can set to any key\n"
             "   (Settings → Hotkeys: click a box and press the key, or Off to hold just one)",
     "1.21": "• Choose which hotkeys new clips get: Settings → Hotkeys → Keys for new clips.\n"
@@ -2912,17 +2916,20 @@ def version_tuple(v):
 
 # ---------------------------------------------------------------- dark theme
 C = {
-    "bg": "#17181b",        # window
-    "panel": "#222327",     # list, inputs, buttons
-    "panel_hi": "#2e3036",  # hover / headings
-    "border": "#34363d",
-    "fg": "#e9e9ec",
-    "muted": "#9a9da6",
-    "accent": "#e5383b",    # logo red
-    "accent_hi": "#f25255",
-    "sel": "#5a1f22",       # selected rows
-    "green": "#4ade80",
-    "orange": "#fbbf24",
+    "bg": "#17191d",        # window
+    "panel": "#22252b",     # list, inputs, buttons, cards
+    "panel_hi": "#2d3139",  # hover / headings
+    "border": "#363b45",
+    "track": "#434954",     # the empty part of a slider
+    "cut": "#121417",       # trimmed-off part of the waveform
+    "fg": "#e6e8ec",
+    "muted": "#9298a3",
+    "accent": "#e7474f",    # red: main button, selection, what's switched on
+    "accent_hi": "#f2626a",
+    "sel": "#5a2227",       # selected rows
+    "green": "#4ade80",     # working / listening
+    "orange": "#fb923c",    # warnings
+    "fav": "#fcd34d",       # favorites
     "red": "#f87171",
     "banner_bg": "#3a2f12",
     "banner_fg": "#fcd34d",
@@ -2930,27 +2937,174 @@ C = {
 STATUS_COLORS = {"black": C["fg"], "green": C["green"], "orange": C["orange"], "red": C["red"]}
 
 
+UI_FONT = UI_HEAD = "Segoe UI"       # Windows 11 has a newer version of it, see apply_dark_theme
+
+
+def _rgb(c):
+    return np.array([int(c[i:i + 2], 16) for i in (1, 3, 5)], dtype=np.float32)
+
+
+def draw_shape(root, w, h, r, fill, border=None, mark=None):
+    """A smooth rounded box as a see-through PNG image. (Drawn here because an update is only
+    this one file.) mark: "tick" or "dot" in white."""
+    import base64
+    import struct
+    import zlib
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32) + 0.5
+    qx, qy = np.abs(x - w / 2) - w / 2 + r, np.abs(y - h / 2) - h / 2 + r
+    d = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0) - r    # < 0 inside
+    alpha = np.clip(0.5 - d, 0, 1)
+    inner = np.clip(-0.5 - d, 0, 1)[..., None]
+    rgb = _rgb(border or fill) * (1 - inner) + _rgb(fill) * inner
+    if mark:
+        if mark == "dot":
+            m = np.hypot(x - w / 2, y - h / 2) - w * 0.2
+        else:
+            pts, m = [(0.25, 0.52), (0.43, 0.70), (0.76, 0.32)], 99.0
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                ax, ay, bx, by = ax * w, ay * h, bx * w, by * h
+                t = np.clip(((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / ((bx - ax) ** 2 + (by - ay) ** 2), 0, 1)
+                m = np.minimum(m, np.hypot(x - ax - t * (bx - ax), y - ay - t * (by - ay)) - w * 0.06)
+        m = np.clip(0.5 - m, 0, 1)[..., None]
+        rgb = rgb * (1 - m) + 255 * m
+    px = np.dstack([rgb, alpha * 255]).round().astype(np.uint8)
+    raw = b"".join(b"\0" + row.tobytes() for row in px)
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+    return tk.PhotoImage(master=root, data=base64.b64encode(png))
+
+
+def rounded_style(root, s, k):
+    """Rounded buttons, cards, tick boxes and radio buttons. k = display scale (1 = 100%)."""
+    art = root.art = {}                      # Tk forgets images nobody holds on to
+
+    def px(n):
+        return max(1, round(n * k))
+
+    def box(name, fill, border, size=24, r=6, mark=None):
+        art[name] = draw_shape(root, px(size), px(size), px(r), fill, border, mark)
+        return art[name]
+    for style, fill, hover, down, line in (("TButton", C["panel"], C["panel_hi"], C["border"], C["border"]),
+                                           ("Card.TButton", C["panel_hi"], C["border"], C["track"], C["track"]),
+                                           ("Accent.TButton", C["accent"], C["accent_hi"], C["sel"], C["accent"])):
+        el = "Round" + style.replace(".", "") + ".button"
+        s.element_create(el, "image", box(style, fill, line),
+                         ("disabled", box(style + "off", C["bg"], C["panel_hi"])),
+                         ("pressed", box(style + "down", down, line)),
+                         ("active", box(style + "hover", hover, line)),
+                         ("focus", box(style + "focus", fill, C["fg"])),
+                         border=px(8), padding=0, sticky="nswe")
+        s.layout(style, [(el, {"sticky": "nswe", "children": [
+            ("Button.padding", {"sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]})]})])
+    s.element_create("Round.card", "image", box("card", C["panel"], C["border"], r=8), border=px(10), padding=0,
+                     sticky="nswe")
+    s.layout("Card.TFrame", [("Round.card", {"sticky": "nswe"})])
+    for kind, r, mark in (("check", 4, "tick"), ("radio", 8, "dot")):
+        el = f"Round.{kind}"
+        s.element_create(el, "image", box(kind, C["panel"], C["muted"], 16, r),
+                         ("disabled", "selected", box(kind + "offon", C["border"], C["border"], 16, r, mark)),
+                         ("disabled", box(kind + "off", C["bg"], C["border"], 16, r)),
+                         ("selected", "active", box(kind + "onhover", C["accent_hi"], C["accent_hi"], 16, r, mark)),
+                         ("selected", box(kind + "on", C["accent"], C["accent"], 16, r, mark)),
+                         ("active", box(kind + "hover", C["panel_hi"], C["fg"], 16, r)),
+                         ("focus", box(kind + "focus", C["panel"], C["fg"], 16, r)),
+                         padding=0, sticky="w", width=px(22))
+        cls = "Checkbutton" if kind == "check" else "Radiobutton"
+        s.layout("T" + cls, [(cls + ".padding", {"sticky": "nswe", "children": [
+            (el, {"side": "left", "sticky": ""}), (cls + ".label", {"side": "left", "sticky": "nswe"})]})])
+    for size, name, fill in ((14, "thumb", "#ffffff"), (14, "thumb_off", C["muted"]), (16, "thumb_hi", "#ffffff")):
+        box(name, fill, fill, size, size / 2)
+
+
+class Slider(tk.Canvas):
+    """A slider with a round handle and a filled track (used like ttk.Scale).
+    set_on(False) greys it out while its effect is off; it can still be dragged."""
+
+    def __init__(self, parent, from_, to, variable, length=120, command=None, bg=None):
+        self.k = parent._root().ui_scale
+        self.w, self.h = round(length * self.k), round(20 * self.k)
+        super().__init__(parent, width=self.w, height=self.h, bg=bg or C["bg"], highlightthickness=0,
+                         cursor="hand2", takefocus=1)
+        self.lo, self.hi, self.var, self.command = from_, to, variable, command
+        self.art, self.on, self.hot = parent._root().art, True, False
+        self.pad = round(9 * self.k)
+        self.trace = variable.trace_add("write", lambda *a: self.draw())
+        self.bind("<Button-1>", self.move)
+        self.bind("<B1-Motion>", self.move)
+        for seq, step in (("<Left>", -1), ("<Down>", -1), ("<Right>", 1), ("<Up>", 1)):
+            self.bind(seq, lambda e, d=step: self.set(self.var.get() + d * self.key_step()))
+        for seq, hot in (("<Enter>", True), ("<Leave>", False), ("<FocusIn>", True), ("<FocusOut>", False)):
+            self.bind(seq, lambda e, h=hot: self.heat(h))
+        self.bind("<Destroy>", lambda e: self.forget_var())
+        self.draw()
+
+    def key_step(self):
+        return 1 if self.hi - self.lo > 5 else 0.05
+
+    def forget_var(self):
+        try:
+            self.var.trace_remove("write", self.trace)
+        except Exception:
+            pass
+
+    def heat(self, hot):
+        self.hot = hot
+        self.draw()
+
+    def set_on(self, on):
+        if on != self.on:
+            self.on = on
+            self.draw()
+
+    def move(self, e):
+        self.set(self.lo + (e.x - self.pad) / (self.w - 2 * self.pad) * (self.hi - self.lo))
+
+    def set(self, value):
+        self.var.set(max(self.lo, min(self.hi, value)))
+        if self.command:
+            self.command(self.var.get())
+
+    def draw(self):
+        self.delete("all")
+        frac = max(0.0, min(1.0, (float(self.var.get()) - self.lo) / (self.hi - self.lo)))
+        x, y, a = self.pad + frac * (self.w - 2 * self.pad), self.h / 2, self.pad
+        wide = max(2, round(4 * self.k))
+        # from the middle when 0 is in the middle (volume, pitch)
+        zero = self.pad + (0 - self.lo) / (self.hi - self.lo) * (self.w - 2 * self.pad) if self.lo < 0 < self.hi else a
+        self.create_line(a, y, self.w - a, y, fill=C["track"], width=wide, capstyle="round")
+        if abs(x - zero) > 1:
+            self.create_line(zero, y, x, y, fill=C["accent"] if self.on else C["muted"], width=wide, capstyle="round")
+        self.create_image(x, y, image=self.art["thumb_hi" if self.hot else "thumb" if self.on else "thumb_off"])
+
+
 def apply_dark_theme(root):
+    global UI_FONT, UI_HEAD
+    fonts = root.tk.splitlist(root.tk.call("font", "families"))
+    if "Segoe UI Variable Text" in fonts and "Segoe UI Variable Display" in fonts:
+        UI_FONT, UI_HEAD = "Segoe UI Variable Text", "Segoe UI Variable Display"
     s = ttk.Style(root)
     s.theme_use("clam")
+    root.ui_scale = max(1.0, root.winfo_fpixels("1i") / 96)
     s.configure(".", background=C["bg"], foreground=C["fg"], fieldbackground=C["panel"],
                 bordercolor=C["border"], lightcolor=C["panel"], darkcolor=C["panel"],
                 troughcolor=C["panel"], selectbackground=C["sel"], selectforeground=C["fg"],
-                insertcolor=C["fg"], font=("Segoe UI", 9))
-    s.configure("TButton", background=C["panel"], padding=(10, 4), focuscolor=C["panel"])
-    s.map("TButton", background=[("disabled", C["bg"]), ("pressed", C["border"]), ("active", C["panel_hi"])],
-          foreground=[("disabled", C["muted"])])
-    s.configure("Accent.TButton", background=C["accent"], foreground="#ffffff")
-    s.map("Accent.TButton", background=[("disabled", C["panel"]), ("active", C["accent_hi"])])
+                insertcolor=C["fg"], font=(UI_FONT, 9))
+    s.configure("TButton", padding=(10, 5))                                     # (shapes: rounded_style)
+    s.map("TButton", background=[], foreground=[("disabled", C["muted"])])
+    s.configure("Card.TButton", background=C["panel"])
+    s.configure("Accent.TButton", foreground="#ffffff", font=(UI_FONT, 9, "bold"))
     try:      # row height from the real font size, so rows don't overlap on scaled (125-200%) displays
-        line = int(root.tk.call("font", "metrics", "{Segoe UI} 9", "-linespace"))
+        line = int(root.tk.call("font", "metrics", f"{{{UI_FONT}}} 9", "-linespace"))
     except Exception:
         line = 16
     s.configure("Treeview", background=C["panel"], fieldbackground=C["panel"], foreground=C["fg"],
                 rowheight=max(24, int(line * 1.55)), borderwidth=0)
     s.map("Treeview", background=[("selected", C["sel"])], foreground=[("selected", "#ffffff")])
     s.configure("Treeview.Heading", background=C["panel_hi"], foreground=C["muted"], relief="flat",
-                font=("Segoe UI", 9, "bold"))
+                font=(UI_FONT, 9, "bold"))
     s.map("Treeview.Heading", background=[("active", C["border"])])
     s.configure("TNotebook", background=C["bg"], bordercolor=C["border"], tabmargins=0)
     s.configure("TNotebook.Tab", background=C["panel"], foreground=C["muted"], padding=(16, 5),
@@ -2963,7 +3117,9 @@ def apply_dark_theme(root):
                 indicatorforeground=C["accent"])
     s.map("TCheckbutton", background=[("active", C["bg"])])
     s.configure("TSpinbox", fieldbackground=C["panel"], arrowcolor=C["fg"], background=C["panel"])
-    s.configure("Vertical.TScrollbar", background=C["panel"], arrowcolor=C["muted"])
+    s.configure("Vertical.TScrollbar", background=C["border"], arrowcolor=C["muted"], gripcount=0)
+    s.map("Vertical.TScrollbar", background=[("disabled", C["panel"]), ("active", C["track"])],
+          arrowcolor=[("disabled", C["border"])])
     s.configure("TRadiobutton", background=C["bg"], indicatorbackground=C["panel"],
                 indicatorforeground=C["accent"])
     s.map("TRadiobutton", background=[("active", C["bg"])])
@@ -2971,7 +3127,11 @@ def apply_dark_theme(root):
     s.configure("TCombobox", fieldbackground=C["panel"], background=C["panel"], foreground=C["fg"],
                 arrowcolor=C["fg"])
     s.map("TCombobox", fieldbackground=[("readonly", C["panel"])], foreground=[("readonly", C["fg"])])
-    s.configure("Horizontal.TScale", background=C["accent"], troughcolor=C["panel"])
+    rounded_style(root, s, root.ui_scale)
+    for w in ("TLabel", "TCheckbutton"):                 # the same things on a card
+        s.configure("Card." + w, background=C["panel"])
+    s.map("Card.TCheckbutton", background=[("active", C["panel"])])
+    s.configure("Card.TSpinbox", fieldbackground=C["bg"], background=C["panel_hi"])
     root.option_add("*TCombobox*Listbox.background", C["panel"])
     root.option_add("*TCombobox*Listbox.foreground", C["fg"])
     root.option_add("*TCombobox*Listbox.selectBackground", C["accent"])
@@ -4055,8 +4215,9 @@ class EditorPlayer:
 
 
 class ClipEditor:
-    W, H = 760, 170
-    GRAB = 8                      # px tolerance for grabbing a trim handle
+    W, H = 960, 200
+    PAD = 10                      # room beside the waveform so the end handles aren't cut off
+    GRAB = 9                      # px tolerance for grabbing a trim handle
 
     def __init__(self, app, idx):
         self.app = app
@@ -4082,56 +4243,71 @@ class ClipEditor:
         win.resizable(False, False)
         win.transient(app.root)
 
-        ttk.Label(win, text=self.clip["title"], font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=12, pady=(10, 2))
+        if win.winfo_screenheight() < 780 * app.root.ui_scale:       # small screens: keep Save on the screen
+            self.H = 140
+        ttk.Label(win, text=self.clip["title"], font=(UI_HEAD, 14, "bold")).pack(anchor="w", padx=16, pady=(12, 0))
         ttk.Label(win, foreground=C["muted"],
                   text="Drag the red handles to trim  ·  click / drag the waveform to scrub  ·  "
-                       "Space = play / stop  ·  [ and ] = set start / end at the cursor").pack(anchor="w", padx=12)
+                       "Space = play / stop  ·  [ and ] = set start / end at the cursor").pack(anchor="w", padx=16)
 
-        self.cv = tk.Canvas(win, width=self.W, height=self.H, bg=C["panel"], highlightthickness=1,
-                            highlightbackground=C["border"], cursor="hand2")
-        self.cv.pack(padx=12, pady=8)
+        self.cv = tk.Canvas(win, width=self.W + 2 * self.PAD, height=self.H, bg=C["panel"], highlightthickness=1,
+                            highlightbackground=C["border"], cursor="hand2",
+                            scrollregion=(-self.PAD, 0, self.W + self.PAD, self.H))
+        self.cv.pack(padx=16, pady=(8, 6))
         self.compute_peaks()
 
-        self.times = ttk.Label(win, font=("Consolas", 10))
-        self.times.pack(anchor="w", padx=12)
+        play = ttk.Frame(win)
+        play.pack(fill="x", padx=16)
+        for text, cmd in [("▶ Play trimmed", self.play_selection), ("▶ From cursor", self.play_from_cursor),
+                          ("■ Stop", self.stop), (None, None), ("[ Start here", self.start_at_cursor),
+                          ("] End here", self.end_at_cursor), ("Reset trim", self.reset_trim)]:
+            if text:
+                ttk.Button(play, text=text, command=cmd, takefocus=0).pack(side="left", padx=(0, 6))
+            else:
+                ttk.Frame(play, width=12).pack(side="left")
+        self.times = {}
+        for name in ("Full clip", "Cursor", "Length", "End", "Start"):            # packed from the right
+            self.times[name] = ttk.Label(play, width=7, anchor="e")
+            self.times[name].pack(side="right")
+            ttk.Label(play, text=name, foreground=C["muted"]).pack(side="right", padx=(8, 0))
 
-        fx = ttk.Frame(win)
-        fx.pack(fill="x", padx=12, pady=(8, 0))
-        ttk.Label(fx, text="Volume").pack(side="left")
+        fx = ttk.Frame(win, style="Card.TFrame", padding=(14, 8))
+        fx.pack(fill="x", padx=16, pady=(10, 0))
+        ttk.Label(fx, text="Volume", style="Card.TLabel").pack(side="left")
         self.vol = tk.DoubleVar(value=0.0)
-        ttk.Scale(fx, from_=-20, to=20, variable=self.vol, length=200,
-                  command=lambda v: self.on_fx()).pack(side="left", padx=6)
-        self.vol_lbl = ttk.Label(fx, width=8, font=("Consolas", 10))
+        Slider(fx, from_=-20, to=20, variable=self.vol, length=260, bg=C["panel"],
+               command=lambda v: self.on_fx()).pack(side="left", padx=6)
+        self.vol_lbl = ttk.Label(fx, width=9, style="Card.TLabel")
         self.vol_lbl.pack(side="left")
-        ttk.Button(fx, text="0 dB", width=5, command=lambda: (self.vol.set(0), self.on_fx()),
+        ttk.Button(fx, text="0 dB", width=5, command=lambda: (self.vol.set(0), self.on_fx()), style="Card.TButton",
                    takefocus=0).pack(side="left")
-        ttk.Button(fx, text="Normalize", command=self.normalize, takefocus=0).pack(side="left", padx=4)
+        ttk.Button(fx, text="Normalize", command=self.normalize, style="Card.TButton",
+                   takefocus=0).pack(side="left", padx=6)
         self.fi_var, self.fo_var = tk.StringVar(value="0"), tk.StringVar(value="0")
-        for label, var in (("Fade in", self.fi_var), ("Fade out", self.fo_var)):
-            ttk.Label(fx, text=label).pack(side="left", padx=(12, 4))
-            sb = ttk.Spinbox(fx, from_=0, to=5, increment=0.1, width=4, textvariable=var,
+        for label, var in (("Fade out", self.fo_var), ("Fade in", self.fi_var)):
+            ttk.Label(fx, text="s", style="Card.TLabel").pack(side="right", padx=(3, 0))
+            sb = ttk.Spinbox(fx, from_=0, to=5, increment=0.1, width=5, textvariable=var, style="Card.TSpinbox",
                              command=self.on_fx, format="%.1f")
-            sb.pack(side="left")
+            sb.pack(side="right")
             sb.bind("<KeyRelease>", lambda e: self.on_fx())
-            ttk.Label(fx, text="s").pack(side="left", padx=(2, 0))
+            ttk.Label(fx, text=label, style="Card.TLabel").pack(side="right", padx=(18, 6))
 
         self.build_effects(win)
 
-        row1 = ttk.Frame(win)
-        row1.pack(fill="x", padx=12, pady=(8, 4))
-        for text, cmd in [("▶ Play trimmed", self.play_selection), ("▶ From cursor", self.play_from_cursor),
-                          ("■ Stop", self.stop), ("[ Start at cursor", self.start_at_cursor),
-                          ("] End at cursor", self.end_at_cursor), ("Reset", self.reset_trim)]:
-            ttk.Button(row1, text=text, command=cmd, takefocus=0).pack(side="left", padx=(0, 4))
-
         row2 = ttk.Frame(win)
-        row2.pack(fill="x", padx=12, pady=(4, 12))
+        row2.pack(fill="x", padx=16, pady=(12, 14))
         self.restore_btn = ttk.Button(row2, text="↺ Restore original", command=self.restore, takefocus=0)
         self.restore_btn.pack(side="left")
-        ttk.Button(row2, text="Close", command=self.close, takefocus=0).pack(side="right")
-        ttk.Button(row2, text="Save as new clip", command=self.save_as_new, takefocus=0).pack(side="right", padx=4)
-        ttk.Button(row2, text="Save changes", style="Accent.TButton", command=self.save_trim,
+        ttk.Button(row2, text="Save changes", style="Accent.TButton", command=self.save_trim, width=18,
                    takefocus=0).pack(side="right")
+        ttk.Button(row2, text="Save as new clip", command=self.save_as_new, takefocus=0).pack(side="right", padx=6)
+        ttk.Button(row2, text="Close", command=self.close, takefocus=0).pack(side="right")
+
+        win.update_idletasks()                                # waveform as wide as everything below it
+        self.W = max(self.W, win.winfo_reqwidth() - 2 * 16 - 2 * self.PAD - 2)
+        self.cv.config(width=self.W + 2 * self.PAD, scrollregion=(-self.PAD, 0, self.W + self.PAD, self.H))
+        self.cv.xview_moveto(0)
+        self.compute_peaks()
 
         self.cv.bind("<Button-1>", self.on_press)
         self.cv.bind("<B1-Motion>", self.on_drag)
@@ -4236,8 +4412,8 @@ class ClipEditor:
         cv, mid = self.cv, self.H / 2
         cv.delete("all")
         xs, xe = self.x_of(self.start), self.x_of(self.end)
-        cv.create_rectangle(0, 0, xs, self.H, fill="#121316", width=0)          # cut regions darker
-        cv.create_rectangle(xe, 0, self.W, self.H, fill="#121316", width=0)
+        cv.create_rectangle(-self.PAD, 0, xs, self.H, fill=C["cut"], width=0)          # cut regions darker
+        cv.create_rectangle(xe, 0, self.W + self.PAD, self.H, fill=C["cut"], width=0)
         cv.create_line(0, mid, self.W, mid, fill=C["border"])
         if self.fx_active:
             cols = ((np.arange(self.W) + 0.5) / self.W * self.n).astype(np.int64)
@@ -4251,10 +4427,11 @@ class ClipEditor:
             top, bot = hi * k * self.scale, lo * k * self.scale
             clipped = inside and max(abs(hi), abs(lo)) * k > 32767 and not effects_active(self.efx)
             cv.create_line(x, mid - min(lim, top), x, mid - max(-lim, bot) + 1,
-                           fill=(C["orange"] if clipped else C["accent"]) if inside else "#4a4c54")
+                           fill=(C["orange"] if clipped else C["accent"]) if inside else C["track"])
         for x in (xs, xe):                                                       # trim handles
             cv.create_line(x, 0, x, self.H, fill=C["accent_hi"], width=2)
-            cv.create_rectangle(x - 6, 0, x + 6, 12, fill=C["accent_hi"], width=0)
+            for y in (0, self.H - 16):
+                cv.create_rectangle(x - 6, y, x + 7, y + 16, fill=C["accent_hi"], width=0)
         self.head = cv.create_line(0, 0, 0, self.H, fill="#ffffff", width=2)
         self.move_head()
         self.update_times()
@@ -4270,9 +4447,9 @@ class ClipEditor:
 
     def update_times(self):
         r = self.rate
-        self.times.config(text=f"Start {fmt_time(self.start / r)}   End {fmt_time(self.end / r)}   "
-                               f"Length {fmt_time((self.end - self.start) / r)}   "
-                               f"Cursor {fmt_time(self.cursor / r)}   (full clip {fmt_time(self.n / r)})")
+        for name, frames in (("Start", self.start), ("End", self.end), ("Length", self.end - self.start),
+                             ("Cursor", self.cursor), ("Full clip", self.n)):
+            self.times[name].config(text=fmt_time(frames / r))
 
     def tick(self):
         if not self.win.winfo_exists():
@@ -4286,13 +4463,10 @@ class ClipEditor:
 
     # ------------------------------------------------------------ effects
     def build_effects(self, win):
-        box = ttk.LabelFrame(win, text="Effects  (tick one, drag its sliders - Play lets you hear it before saving)",
-                             padding=(8, 4))
-        box.pack(fill="x", padx=12, pady=(8, 0))
-        top = ttk.Frame(box)
-        top.grid(row=0, column=0, sticky="we", pady=(0, 4))
-        box.columnconfigure(0, weight=1)
-        ttk.Label(top, text="Preset").pack(side="left")
+        top = ttk.Frame(win)
+        top.pack(fill="x", padx=16, pady=(12, 6))
+        ttk.Label(top, text="Effects", font=(UI_HEAD, 12, "bold")).pack(side="left", padx=(0, 16))
+        ttk.Label(top, text="Preset", foreground=C["muted"]).pack(side="left")
         self.preset_var = tk.StringVar()
         cb = ttk.Combobox(top, textvariable=self.preset_var, values=list(EFFECT_PRESETS), state="readonly", width=25,
                           height=min(25, len(EFFECT_PRESETS)))
@@ -4303,45 +4477,59 @@ class ClipEditor:
         self.fx_lbl = ttk.Label(top, foreground=C["muted"])
         self.fx_lbl.pack(side="right")
 
-        self.ev = {}
-        left = [("Echo", "echo_on", [("Delay", "echo_delay", 50, 1000), ("Amount", "echo_amount", 0, 100)]),
-                ("Reverb", "reverb_on", [("Size", "reverb_size", 0, 100), ("Mix", "reverb_mix", 0, 100)]),
-                ("Stutter", "stutter_on", [("Repeats", "stutter_reps", 1, 6), ("Length", "stutter_ms", 60, 400)]),
-                ("Crowd", "crowd_on", [("People", "crowd_size", 2, 30), ("Spread", "crowd_spread", 0, 100)]),
-                ("Pitch", "pitch_on", [("", "pitch", -12, 12)]),
-                ("Speed", "speed_on", [("", "speed", 0.5, 2.0)])]
-        right = [("Bass boost", "bass_on", [("", "bass", 0, 24)]),
-                 ("Muffled", "muffle_on", [("", "muffle", 0, 100)]),
-                 ("Phone / radio", "phone_on", [("Grit", "phone_grit", 0, 100)]),
-                 ("Robot", "robot_on", [("Tone", "robot_tone", 20, 200)]),
-                 ("Auto-tune", "tune_on", [("Note", "tune_note", 0, 11),
-                                           ("check", "tune_scale", "Key's scale", 0)]),
-                 ("Reverse clip", "reverse", [("check", "reverse_end", "Reverse result", 0)])]
-        cols = ttk.Frame(box)
-        cols.grid(row=1, column=0, sticky="w")
-        for c, (items, name_w) in enumerate(((left, 7), (right, 13))):
-            colf = ttk.Frame(cols)
-            colf.grid(row=0, column=c, sticky="nw", padx=(0, 18) if c == 0 else 0)
-            for name, on_key, sliders in items:
-                row = ttk.Frame(colf)
-                row.pack(anchor="w", pady=1)
+        self.ev, self.sliders, self.groups = {}, {}, {}
+        groups = [
+            ("Audio", [("Echo", "echo_on", [("Delay", "echo_delay", 50, 1000), ("Amount", "echo_amount", 0, 100)]),
+                       ("Reverb", "reverb_on", [("Size", "reverb_size", 0, 100), ("Mix", "reverb_mix", 0, 100)]),
+                       ("Bass boost", "bass_on", [("", "bass", 0, 24)]),
+                       ("Muffled", "muffle_on", [("", "muffle", 0, 100)])]),
+            ("Voice", [("Pitch", "pitch_on", [("", "pitch", -12, 12)]),
+                       ("Robot", "robot_on", [("Tone", "robot_tone", 20, 200)]),
+                       ("Phone / radio", "phone_on", [("Grit", "phone_grit", 0, 100)]),
+                       ("Auto-tune", "tune_on", [("Note", "tune_note", 0, 11),
+                                                 ("check", "tune_scale", "Key's scale", 0)])]),
+            ("Creative", [("Stutter", "stutter_on", [("Repeats", "stutter_reps", 1, 6), ("Length", "stutter_ms", 60, 400)]),
+                          ("Crowd", "crowd_on", [("People", "crowd_size", 2, 30), ("Spread", "crowd_spread", 0, 100)]),
+                          ("Speed", "speed_on", [("", "speed", 0.5, 2.0)]),
+                          ("Reverse clip", "reverse", [("check", "reverse_end", "Reverse result", 0)])])]
+        cols = ttk.Frame(win)
+        cols.pack(fill="x", padx=16)
+        line = round(27 * self.app.root.ui_scale)
+        for c, (group, items) in enumerate(groups):
+            cols.columnconfigure(c, weight=1, uniform="fx")
+            card = ttk.Frame(cols, style="Card.TFrame", padding=(14, 8, 10, 8))
+            card.grid(row=0, column=c, sticky="nswe", padx=(0 if c == 0 else 5, 0 if c == 2 else 5))
+            card.columnconfigure(2, weight=1)
+            ttk.Label(card, text=group, style="Card.TLabel", font=(UI_FONT, 10, "bold")).grid(
+                row=0, column=0, columnspan=2, sticky="w", pady=(0, 2))
+            count = ttk.Label(card, style="Card.TLabel", foreground=C["accent_hi"])      # "2 on"
+            count.grid(row=0, column=2, columnspan=2, sticky="e")
+            self.groups[group] = (count, [on_key for _, on_key, _ in items])
+            r = 1
+            for name, on_key, controls in items:
                 v = self.ev[on_key] = tk.BooleanVar(value=self.efx[on_key])
-                ttk.Checkbutton(row, text=name, variable=v, width=name_w, takefocus=0,
-                                command=self.on_effects).pack(side="left")
-                for label, key, lo, hi in sliders:
-                    if label == "check":                    # a second tick box on the same row
+                ttk.Checkbutton(card, text=name, variable=v, style="Card.TCheckbutton", takefocus=0,
+                                command=self.on_effects).grid(row=r, column=0, sticky="w")
+                for label, key, lo, hi in controls:
+                    card.rowconfigure(r, minsize=line)
+                    if label == "check":                    # a second tick box
                         v2 = self.ev[key] = tk.BooleanVar(value=self.efx[key])
-                        ttk.Checkbutton(row, text=lo, variable=v2, takefocus=0,
+                        ttk.Checkbutton(card, text=lo, variable=v2, style="Card.TCheckbutton", takefocus=0,
                                         command=lambda k=on_key: self.on_effects(
-                                            turn_on=None if k == "reverse" else k)).pack(side="left", padx=(8, 0))
+                                            turn_on=None if k == "reverse" else k)).grid(
+                            row=r, column=1, columnspan=3, sticky="w", padx=(6, 0))
+                        r += 1
                         continue
-                    ttk.Label(row, text=label, foreground=C["muted"], width=7, anchor="e").pack(side="left")
+                    ttk.Label(card, text=label, style="Card.TLabel", foreground=C["muted"]).grid(
+                        row=r, column=1, sticky="e", padx=(6, 2))
                     var = self.ev[key] = tk.DoubleVar(value=self.efx[key])
-                    ttk.Scale(row, from_=lo, to=hi, variable=var, length=110,
-                              command=lambda val, k=on_key: self.on_effects(turn_on=k)).pack(side="left", padx=4)
-                    lbl = ttk.Label(row, width=7, font=("Consolas", 9))
-                    lbl.pack(side="left")
-                    self.ev[key + "_lbl"] = lbl
+                    sl = Slider(card, from_=lo, to=hi, variable=var, length=112, bg=C["panel"],
+                                command=lambda val, k=on_key: self.on_effects(turn_on=k))
+                    sl.grid(row=r, column=2, sticky="e")
+                    self.sliders.setdefault(on_key, []).append(sl)
+                    lbl = self.ev[key + "_lbl"] = ttk.Label(card, width=7, style="Card.TLabel", anchor="e")
+                    lbl.grid(row=r, column=3, sticky="e")
+                    r += 1
         self.on_effects()
 
     @staticmethod
@@ -4370,6 +4558,12 @@ class ClipEditor:
                 v = int(round(v))
             self.efx[key] = v
             self.ev[key + "_lbl"].config(text=self.effect_text(key, v))
+        for on_key, sliders in self.sliders.items():
+            for sl in sliders:
+                sl.set_on(self.efx[on_key])
+        for count, keys in self.groups.values():
+            on = sum(self.efx[k] for k in keys)
+            count.config(text=f"{on} on" if on else "")
         self.redraw()
 
     def set_effects(self, values):
@@ -4485,25 +4679,28 @@ class ClipEditor:
 
     # -------------------------------------------------------------- mouse
     def on_hover(self, e):
-        near = min(abs(e.x - self.x_of(self.start)), abs(e.x - self.x_of(self.end))) <= self.GRAB
+        x = e.x - self.PAD
+        near = min(abs(x - self.x_of(self.start)), abs(x - self.x_of(self.end))) <= self.GRAB
         self.cv.config(cursor="sb_h_double_arrow" if near else "hand2")
 
     def on_press(self, e):
+        x = e.x - self.PAD
         self.cv.focus_set()
         xs, xe = self.x_of(self.start), self.x_of(self.end)
-        if abs(e.x - xs) <= self.GRAB and abs(e.x - xs) <= abs(e.x - xe):
+        if abs(x - xs) <= self.GRAB and abs(x - xs) <= abs(x - xe):
             self.drag = "start"
-        elif abs(e.x - xe) <= self.GRAB:
+        elif abs(x - xe) <= self.GRAB:
             self.drag = "end"
         else:
             self.drag = "cursor"
             self.was_playing = self.player.playing
-            self.cursor = self.frame_of(e.x)
+            self.cursor = self.frame_of(x)
             self.snippet()
         self.on_drag(e)
 
     def on_drag(self, e):
-        f = self.frame_of(e.x)
+        x = e.x - self.PAD
+        f = self.frame_of(x)
         min_len = int(self.rate * 0.05)
         if self.drag == "start":
             self.start = min(f, self.end - min_len)
@@ -5250,13 +5447,13 @@ class SavedToast:
         w.configure(bg=C["accent"])
         inner = tk.Frame(w, bg=C["panel"], padx=16, pady=10)
         inner.pack(padx=(4, 0), pady=0, fill="both", expand=True)       # red strip on the left
-        self.head = tk.Label(inner, bg=C["panel"], font=("Segoe UI", 12, "bold"), anchor="w")
+        self.head = tk.Label(inner, bg=C["panel"], font=(UI_HEAD, 12, "bold"), anchor="w")
         self.head.pack(fill="x")
-        self.line = tk.Label(inner, bg=C["panel"], fg=C["fg"], font=("Segoe UI", 10), anchor="w")
+        self.line = tk.Label(inner, bg=C["panel"], fg=C["fg"], font=(UI_FONT, 10), anchor="w")
         self.line.pack(fill="x")
-        self.key = tk.Label(inner, bg=C["panel"], fg=C["accent_hi"], font=("Segoe UI", 13, "bold"), anchor="w")
+        self.key = tk.Label(inner, bg=C["panel"], fg=C["accent_hi"], font=(UI_HEAD, 13, "bold"), anchor="w")
         self.key.pack(fill="x", pady=(2, 0))
-        self.extra = tk.Label(inner, bg=C["panel"], fg=C["orange"], font=("Segoe UI", 9), anchor="w")
+        self.extra = tk.Label(inner, bg=C["panel"], fg=C["orange"], font=(UI_FONT, 9), anchor="w")
         self.extra.pack(fill="x")
         w.update_idletasks()
         self.hwnd = c_void_p(int(w.wm_frame(), 16))

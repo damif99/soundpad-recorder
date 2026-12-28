@@ -711,6 +711,56 @@ def group_list(t):
     app.quit()
 
 
+def group_editor(t):
+    """The clip editor's controls, used with a (made-up) mouse."""
+    s, fake = load()
+    p = os.path.join(os.environ["APPDATA"], "e.wav")
+    s.write_wav16(p, noise(2, 1, 3000), 48000)
+    app, run = make_app(s, clips=[{"path": p, "title": "e", "hotkey": None}])
+    run(0.3)
+    ed = s.ClipEditor(app, 0)
+    ed.player.play = lambda *a, **k: None                       # silent
+    run(0.4)
+
+    def drag(w, x1, x2, y=8):
+        w.event_generate("<Button-1>", x=int(x1), y=y)
+        w.event_generate("<B1-Motion>", x=int(x2), y=y)
+        w.event_generate("<ButtonRelease-1>", x=int(x2), y=y)
+        app.root.update()
+    t.ok("waveform fills the window", ed.win.winfo_width() - ed.cv.winfo_width() <= 34,
+         (ed.win.winfo_width(), ed.cv.winfo_width()))
+    t.ok("editor fits the screen", ed.win.winfo_height() < min(700, ed.win.winfo_screenheight()), ed.win.winfo_height())
+    drag(ed.cv, ed.PAD, ed.PAD + ed.W / 4)
+    drag(ed.cv, ed.PAD + ed.W, ed.PAD + ed.W * 3 / 4)
+    t.ok("trim handles follow the mouse", abs(ed.start - ed.n / 4) < 200 and abs(ed.end - ed.n * 3 / 4) < 200, (ed.start, ed.end))
+    drag(ed.cv, ed.PAD + ed.W / 2, ed.PAD + ed.W / 2)
+    t.ok("cursor goes where you click", abs(ed.cursor - ed.n / 2) < 200, ed.cursor)
+    keys = {k for k, v in s.EFFECT_DEFAULTS.items()}
+    t.ok("every effect setting has a control", keys <= set(ed.ev), keys - set(ed.ev))
+    bad = []
+    for on_key, sliders in ed.sliders.items():
+        for sl in sliders:
+            ed.set_effects(s.EFFECT_DEFAULTS)
+            drag(sl, 0, sl.w)
+            top = sl.var.get()
+            if top != sl.hi or not ed.efx[on_key] or not sl.on:
+                bad.append((on_key, top, sl.hi))
+            drag(sl, sl.w, 0)
+            if sl.var.get() != sl.lo:
+                bad.append((on_key, sl.var.get(), sl.lo))
+    t.ok("every slider reaches both ends and switches its effect on", not bad and len(ed.sliders) == 11, bad)
+    ed.set_effects({**s.EFFECT_DEFAULTS, "echo_on": True, "bass_on": True})
+    t.ok("groups say how many are on", [c.cget("text") for c, _ in ed.groups.values()] == ["2 on", "", ""])
+    ed.apply_preset(next(iter(s.EFFECT_PRESETS)))
+    t.ok("presets still work", s.effects_active(ed.efx))
+    traces = len(ed.vol.trace_info())
+    ed.close()
+    run(0.2)
+    t.ok("sliders clean up after closing", traces == 1 and not ed.vol.trace_info())
+    t.ok("no error boxes", not [m for m in fake["msgs"] if m[0] == "showerror"], fake["msgs"])
+    app.quit()
+
+
 def group_effects(t):
     import numpy as np
     s, _ = load()
