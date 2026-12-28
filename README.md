@@ -90,7 +90,7 @@ The current version is shown in the window title. You only need the full zip aga
 - **Hotkeys don't work while a game is focused** → right-click the exe → *Run as administrator*.
 - **"Nothing to save"** → nothing was playing on your PC in the last few seconds.
 - **"Soundpad: NOT running"** → open Soundpad from Steam (the app tries to start it for you).
-- It records whatever is your **Windows default output device**, and follows it if you switch.
+- It records your **Windows default speaker** and follows it when you switch. To always record one speaker, pick it in *Settings → What to record → Speaker to record*.
 - Crash details are saved to `%APPDATA%\SoundpadRecorder\crash.log`.
 
 ---

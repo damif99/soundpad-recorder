@@ -32,7 +32,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.17"        # bump this before running make_update.py
+VERSION = "1.18"        # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -65,6 +65,7 @@ DEFAULTS = {
     "auto_normalize": False,         # level every new clip to about -1 dB peak
     "rec_source": "all",             # "all" | "only" (one app) | "except" (all but one app)
     "rec_app": "",                   # e.g. "Discord.exe"
+    "rec_device": "",                # speaker to record ("" = follow Windows' default speaker)
     "close_to_tray": True,           # X hides to the tray; hotkeys keep working
     "notify_popup": True,            # small "Clip saved - hotkey ..." box in the corner
     "notify_sound": True,            # short chime when a clip is saved
@@ -184,16 +185,39 @@ class Soundpad:
 
 
 # ------------------------------------------------------------------- replay buffer
+_PA_LOCK = threading.Lock()      # PyAudio start / terminate aren't thread-safe
+_pa_open = 0
+
+
+def new_pyaudio():
+    """A PyAudio instance. Its device list is only fresh when no other instance is open."""
+    global _pa_open
+    with _PA_LOCK:
+        pa = pyaudio.PyAudio()
+        _pa_open += 1
+        return pa
+
+
+def end_pyaudio(pa):
+    global _pa_open
+    with _PA_LOCK:
+        _pa_open -= 1
+        pa.terminate()
+
+
 class ReplayBuffer:
-    """Continuously captures the default output device into a time-stamped ring buffer.
+    """Continuously captures an output device (Windows' default, or the one picked in
+    Settings) into a time-stamped ring buffer.
 
     Must be driven from a single thread with COM initialised (see App.audio_worker).
     Note: Windows only delivers loopback audio while something is playing, so
     silent gaps are skipped - "last 10 s" means the last 10 s that had sound.
     """
 
-    def __init__(self, keep_seconds, source_fn=lambda: ("all", "")):
+    def __init__(self, keep_seconds, source_fn=lambda: ("all", ""), device_fn=lambda: ""):
         self.keep = keep_seconds
+        self.device_fn = device_fn          # -> speaker picked in Settings ("" = Windows' default)
+        self.want = None                    # speaker the running capture was started for
         self.source_fn = source_fn          # -> (mode, app exe): mode "all" | "only" | "except"
         self.active = None                  # source the running capture was started with
         self.proc = None                    # ProcessCapture when recording one app / all but one
@@ -244,8 +268,12 @@ class ReplayBuffer:
         """Start capturing. Returns (label, colour) for the status line.
         Raises AppNotRunning when set to record only an app that isn't open."""
         self.close()
-        self.pa = pyaudio.PyAudio()
-        dev = self.pa.get_default_wasapi_loopback()
+        picked, self.want = self.device_fn(), self.wanted_device()
+        self.pa = new_pyaudio()
+        dev = next((d for d in self.pa.get_loopback_device_info_generator()
+                    if self.want and d["name"].replace(" [Loopback]", "") == self.want), None)
+        if dev is None:
+            dev = self.pa.get_default_wasapi_loopback()
         self.dev_name = dev["name"].replace(" [Loopback]", "")
         mode, app = self.active = tuple(self.source_fn())
         self.waiting = False
@@ -274,6 +302,8 @@ class ReplayBuffer:
                                    rate=self.rate, input=True,
                                    input_device_index=dev["index"],
                                    frames_per_buffer=1024, stream_callback=self._cb)
+        if picked and picked != self.dev_name:
+            note += "  (your picked speaker isn't connected)"
         return self.dev_name + note, ("orange" if "couldn't" in note else "green")
 
     def should_restart(self):
@@ -302,19 +332,29 @@ class ReplayBuffer:
             self.stream = None
         if self.pa:
             try:
-                self.pa.terminate()
+                end_pyaudio(self.pa)
             except Exception:
                 pass
             self.pa = None
 
-    def default_device_changed(self):
-        """Cheap check using a throwaway PyAudio (device list is cached per instance)."""
-        pa = pyaudio.PyAudio()
+    def wanted_device(self):
+        """Name of the speaker to record: the picked one while it's connected, else Windows'
+        default. Asks Windows directly - PyAudio's device list is frozen while we capture."""
         try:
-            name = pa.get_default_wasapi_loopback()["name"].replace(" [Loopback]", "")
-        finally:
-            pa.terminate()
-        return name != self.dev_name
+            picked = self.device_fn()
+            if picked and picked in output_devices():
+                return picked
+            return default_output()
+        except Exception as e:
+            print("speaker check:", e)
+            return ""
+
+    def default_device_changed(self):
+        want = self.wanted_device()
+        if not want or want == self.want:
+            return False
+        # someone else (the clip editor's player) keeps the old device list alive: wait for it
+        return _pa_open <= (1 if self.pa else 0)
 
     @property
     def healthy(self):
@@ -707,7 +747,8 @@ class App:
     def audio_worker(self):
         ctypes.windll.ole32.CoInitializeEx(None, 0)
         self.buffer = ReplayBuffer(self.keep_seconds(),
-                                   lambda: (self.st.get("rec_source", "all"), self.st.get("rec_app", "")))
+                                   lambda: (self.st.get("rec_source", "all"), self.st.get("rec_app", "")),
+                                   lambda: self.st.get("rec_device", ""))
         self._start_buffer()
         last_check = time.monotonic()
         while True:
@@ -1154,7 +1195,7 @@ class App:
     def save_last(self, seconds):
         """Runs on the audio thread."""
         self.save_audio(self.buffer.grab(seconds), "Clip",
-                        "Nothing to save (no PC audio in the buffer)")
+                        f"Nothing to save (no sound on {self.buffer.dev_name or 'your speaker'})")
 
     def start_manual(self):
         if not self.buffer.healthy:
@@ -1531,6 +1572,24 @@ class App:
                   text="Pick the app's .exe - it has to be open to show up (Discord.exe, a game, chrome.exe...).\n"
                        "\"Except\" is handy for recording a game without your friends' voices in Discord."
                   ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        try:
+            speakers, now = output_devices(), default_output()
+        except Exception:
+            speakers, now = [], ""
+        follow = "Windows default speaker"
+        picked = self.st.get("rec_device", "")
+        if picked and picked not in speakers:
+            speakers.insert(0, picked)              # unplugged right now: keep the choice
+        spk = tk.StringVar(value=picked or follow)
+        spk_row = ttk.Frame(src_box)
+        spk_row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(spk_row, text="Speaker to record:").pack(side="left")
+        ttk.Combobox(spk_row, textvariable=spk, values=[follow] + speakers, state="readonly",
+                     width=46).pack(side="left", padx=(8, 0))
+        ttk.Label(src_box, foreground=C["muted"], justify="left",
+                  text="Used by \"Everything you hear\". The default follows Windows when you switch speakers.\n"
+                       f"Windows is using: {now or 'no speaker'}"
+                  ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         folder = tk.StringVar(value=self.st["save_dir"])
         fr = ttk.LabelFrame(win, text="Save folder", padding=8)
@@ -1585,6 +1644,7 @@ class App:
             if app_name and not app_name.lower().endswith(".exe"):
                 app_name += ".exe"
             mode = src.get() if app_name else "all"
+            self.st["rec_device"] = "" if spk.get() == follow else spk.get()
             self.st["rec_source"], self.st["rec_app"] = mode, app_name   # audio thread restarts within ~3 s
             save_state(self.st)
             if self.buffer:
@@ -1980,6 +2040,10 @@ CHANGELOG = {
     "1.12.1": "• Fixed v1.12 crashing on start for anyone who installed it as an update\n"
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
+    "1.18": "• Fixed: after switching speakers / headset, the app kept recording the old one\n"
+            "   (\"no PC audio in the buffer\"). It now follows Windows within a few seconds\n"
+            "• New: Settings → What to record → Speaker to record. Leave it on Windows'\n"
+            "   default speaker, or pick a specific one",
     "1.17": "• Back to playing your sounds through Soundpad (the Steam app), like v1.13.\n"
             "   The built-in player / virtual mic from v1.14-1.16 has been removed.\n"
             "• Auto-tune, Crowd and all other effects and presets are still here",
@@ -2843,7 +2907,7 @@ class EditorPlayer:
 
     def _run(self):
         ctypes.windll.ole32.CoInitializeEx(None, 0)
-        pa = pyaudio.PyAudio()
+        pa = new_pyaudio()
         stream = None
         try:
             dev = pa.get_default_output_device_info()
@@ -2885,7 +2949,7 @@ class EditorPlayer:
                     stream.stop_stream()
                     stream.close()
             finally:
-                pa.terminate()
+                end_pyaudio(pa)
 
 
 class ClipEditor:
@@ -3521,6 +3585,98 @@ def _vcall(obj, index, argtypes=(), *args, restype=ctypes.HRESULT):
 def _release(obj):
     if obj and (obj.value if isinstance(obj, c_void_p) else obj):
         _vcall(obj, 2, restype=c_ulong)
+
+
+class _PROPERTYKEY(Structure):
+    _fields_ = [("fmtid", GUID), ("pid", c_ulong)]
+
+
+class _PROPVARIANT(Structure):
+    _fields_ = [("vt", c_ushort), ("r1", c_ushort), ("r2", c_ushort), ("r3", c_ushort),
+                ("p", c_void_p), ("p2", c_void_p)]
+
+
+def _in_com_thread(fn, timeout=10):
+    """Run fn on a short-lived thread with COM set up (safe from any thread, incl. Tk's)."""
+    box = {}
+
+    def run():
+        _ole32.CoInitializeEx(None, 0)
+        try:
+            box["v"] = fn()
+        except BaseException as e:
+            box["e"] = e
+        finally:
+            _ole32.CoUninitialize()
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout)
+    if "e" in box:
+        raise box["e"]
+    return box.get("v")
+
+
+def _co_create(clsid, iid):
+    obj = c_void_p()
+    _ole32.CoCreateInstance.argtypes = [POINTER(GUID), c_void_p, c_ulong, POINTER(GUID), POINTER(c_void_p)]
+    _ole32.CoCreateInstance.restype = ctypes.HRESULT
+    _ole32.CoCreateInstance(byref(_guid(clsid)), None, 0x17, byref(_guid(iid)), byref(obj))
+    return obj
+
+
+def _mm_enum():
+    return _co_create("{BCDE0395-E52F-467C-8E3D-C4579291692E}", "{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+
+
+def _mm_name(dev):
+    store = c_void_p()
+    _vcall(dev, 4, (c_ulong, POINTER(c_void_p)), 0, byref(store))
+    try:
+        pk = _PROPERTYKEY(_guid("{a45c254e-df1c-4efd-8020-67d146a850e0}"), 14)   # friendly name
+        pv = _PROPVARIANT()
+        _vcall(store, 5, (POINTER(_PROPERTYKEY), POINTER(_PROPVARIANT)), byref(pk), byref(pv))
+        name = ctypes.wstring_at(pv.p) if pv.vt == 31 and pv.p else ""
+        _ole32.PropVariantClear(byref(pv))
+        return name
+    finally:
+        _release(store)
+
+
+def output_devices():
+    """Names of the connected speakers / headphones."""
+    def work():
+        enum, coll, out = _mm_enum(), c_void_p(), []
+        try:
+            _vcall(enum, 3, (c_int, c_ulong, POINTER(c_void_p)), 0, 1, byref(coll))
+            n = c_uint()
+            _vcall(coll, 3, (POINTER(c_uint),), byref(n))
+            for i in range(n.value):
+                dev = c_void_p()
+                _vcall(coll, 4, (c_uint, POINTER(c_void_p)), i, byref(dev))
+                try:
+                    out.append(_mm_name(dev))
+                finally:
+                    _release(dev)
+        finally:
+            _release(coll)
+            _release(enum)
+        return out
+    return _in_com_thread(work) or []
+
+
+def default_output():
+    """Name of Windows' default speaker right now ("" if there is none)."""
+    def work():
+        enum, dev = _mm_enum(), c_void_p()
+        try:
+            _vcall(enum, 4, (c_int, c_int, POINTER(c_void_p)), 0, 0, byref(dev))
+            return _mm_name(dev)
+        except OSError:
+            return ""
+        finally:
+            _release(dev)
+            _release(enum)
+    return _in_com_thread(work) or ""
 
 
 class AppNotRunning(Exception):
