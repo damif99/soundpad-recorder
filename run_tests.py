@@ -53,6 +53,11 @@ def _isolate():
     globals()["fetch_latest_release"] = lambda *a, **k: (VERSION, "", "")
     globals()["move_to_recycle_bin"] = lambda p: (os.remove(p), True)[1]
     globals()["cleanup_stale_temp_dirs"] = lambda: None
+    fake["setup"], fake["setup_says"], fake["heard"] = [], {"ok": True}, "yes"     # never the real mic
+    globals()["run_mic_setup"] = lambda *a, **k: (fake["setup"].append(a), dict(fake["setup_says"]))[1]
+    globals()["mic_check"] = lambda *a, **k: fake["heard"]
+    fake["on_mic"] = addon_on_mic
+    globals()["addon_on_mic"] = lambda mic, root=None: bool(mic) and (fake["setup"] or [("",)])[-1][:2] == ("install", mic)
     fake["real_hotkeys"] = keyboard.add_hotkey, keyboard.remove_hotkey
     keyboard.add_hotkey = lambda k, fn, **kw: fake["keys"].__setitem__(k, fn) or k
     keyboard.remove_hotkey = lambda k: fake["keys"].pop(k, None)
@@ -79,7 +84,7 @@ def hide_windows():
         raise OSError(f"no hidden desktop (error {ctypes.get_last_error()})")
 
 
-def run_hidden(exe, env, timeout):
+def run_hidden(exe, env, timeout, args=""):
     """Run a program on the hidden desktop and wait for it."""
     import ctypes
     from ctypes import wintypes as w
@@ -99,7 +104,7 @@ def run_hidden(exe, env, timeout):
     si, pi = SI(), PI()
     si.cb, si.lpDesktop = ctypes.sizeof(SI), DESKTOP
     block = ctypes.create_unicode_buffer("".join(f"{a}={b}\0" for a, b in sorted(env.items(), key=lambda x: x[0].upper())) + "\0")
-    if not k.CreateProcessW(exe, ctypes.create_unicode_buffer(f'"{exe}"'), None, None, False, 0x400, block, None,
+    if not k.CreateProcessW(exe, ctypes.create_unicode_buffer(f'"{exe}" {args}'), None, None, False, 0x400, block, None,
                             ctypes.byref(si), ctypes.byref(pi)):
         raise OSError(f"couldn't start it (error {ctypes.get_last_error()})")
     done = k.WaitForSingleObject(pi.p, int(timeout * 1000)) == 0
@@ -449,7 +454,7 @@ def group_keys(t):
     t.ok("no free key left -> none", app.next_free_hotkey() is None)
     w = settings()
     nb = find(w, s.ttk.Notebook)[0]
-    t.ok("three tabs", [nb.tab(i, "text") for i in nb.tabs()] == ["Hotkeys", "Recording", "App"])
+    t.ok("four tabs", [nb.tab(i, "text") for i in nb.tabs()] == ["Hotkeys", "Recording", "Playback", "App"])
     spin = find(w, s.ttk.Spinbox)[0]
     spin.set("33")
     find(w, s.ttk.Button, "Reset this tab")[0].invoke()
@@ -993,6 +998,278 @@ def group_backup(t):
     app.quit()
 
 
+def private_registry(folder):
+    """A registry file of our own, only visible to this process. The real registry isn't touched."""
+    import ctypes
+    a = ctypes.WinDLL("advapi32")
+    a.RegLoadAppKeyW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    h = ctypes.c_void_p()
+    err = a.RegLoadAppKeyW(os.path.join(folder, "test.hiv"), ctypes.byref(h), 0xF003F, 0, 0)
+    if err:
+        raise OSError(f"no private registry ({err})")
+    return h.value
+
+
+def group_mic(t):
+    """Playing straight into the mic: setup and undo (private registry), the sound, and Settings."""
+    import ctypes, hashlib, threading, winreg as w
+    import numpy as np
+    s, fake = load()
+    tmp = os.environ["APPDATA"]
+    # ---- setup and undo
+    root = private_registry(tmp)
+    unite, ours = "{27384E53-9860-0AC3-9519-C60EBCAA2C71}", s.MICFX_CLSID
+    default = ["{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"]
+    F = s._FX
+    kinds = {"soundpad": {F + "7": (unite, 1), s._FX_MODES: (default, 7)}, "plain": {}, "list": {F + "15": ([unite], 7), F + "7": (unite, 1)},
+             "older": {F + "1": (unite, 1), F + "2": (unite, 1)}, "turned off": {s._FX_OFF: (1, 4)}}
+    ids = {}
+    for n, (kind, vals) in enumerate(kinds.items()):
+        g = "{01ddb36b-ff1f-4ad1-b103-82d6be0897%02x}" % n
+        ids[kind] = "{0.0.1.00000000}." + g
+        with w.CreateKey(root, f"{s._CAPTURE_KEY}\\{g}\\FxProperties") as k:
+            for name, (v, ty) in vals.items():
+                w.SetValueEx(k, name, 0, ty, v)
+
+    def fx(kind):
+        with w.OpenKey(root, f"{s._CAPTURE_KEY}\\{s._mic_guid(ids[kind])}\\FxProperties") as k:
+            return {w.EnumValue(k, i)[0]: w.EnumValue(k, i)[1:] for i in range(w.QueryInfoKey(k)[1])}
+    prog, data, restarts = os.path.join(tmp, "prog"), os.path.join(tmp, "data"), []
+    make = lambda: s.MicSetup(root, prog, data, lambda: restarts.append(1))
+    out = os.path.join(tmp, "r.json")
+    expect = {"soundpad": (F + "7", ours), "plain": (F + "7", ours), "list": (F + "15", [unite, ours]), "older": (F + "2", ours),
+              "turned off": (F + "7", ours)}
+    good = undone = True
+    for kind in kinds:
+        code = s.mic_setup_main(["install", ids[kind], out], make())
+        slot, want = expect[kind]
+        now = fx(kind)
+        good &= code == 0 and now[slot][0] == want and fake["on_mic"](ids[kind], root) and not (now.get(s._FX_OFF) or (0,))[0]
+        good &= kind == "older" or now[s._FX_MODES][0] == default
+        undone &= s.mic_setup_main(["remove", "-", out], make()) == 0 and fx(kind) == kinds[kind] and not fake["on_mic"](ids[kind], root)
+    t.ok("add-on goes on every kind of mic", good, {k: fx(k) for k in kinds})
+    t.ok("taking it off puts each mic back exactly", undone, {k: fx(k) for k in kinds})
+    t.ok("nothing left behind afterwards", not os.path.exists(prog) and not os.path.exists(data) and
+         all(not _key(w, root, k) for k in (s._CLSID_KEY, s._APO_KEY, s._OURS_KEY)))
+    m = make()
+    m.install(s._mic_guid(ids["soundpad"]))
+    dll = glob.glob(os.path.join(prog, "sprmicfx-*.dll"))
+    built = os.path.join(HERE, "micfx", "sprmicfx.dll")
+    raw = open(dll[0], "rb").read() if len(dll) == 1 else b""
+    copy = os.path.join(tmp, "copy.dll")                       # (loading it would keep the real one in use)
+    open(copy, "wb").write(raw)
+    t.ok("the add-on's file is complete", raw[:2] == b"MZ" and ctypes.WinDLL(copy).DllGetClassObject is not None and
+         (not os.path.exists(built) or open(built, "rb").read() == raw), dll)
+    m.install(s._mic_guid(ids["soundpad"]))
+    m.install(s._mic_guid(ids["plain"]))
+    t.ok("installing twice or on another mic keeps the first one's settings", fx("soundpad") == kinds["soundpad"] and
+         F + "7" in fx("plain"), fx("soundpad"))
+    with w.OpenKey(root, f"{s._CAPTURE_KEY}\\{s._mic_guid(ids['plain'])}\\FxProperties", 0, w.KEY_SET_VALUE) as k:
+        w.SetValueEx(k, F + "7", 0, 1, unite)                # e.g. Soundpad puts itself back meanwhile
+    m.remove()
+    t.ok("an add-on someone else put there since then stays", fx("plain")[F + "7"][0] == unite, fx("plain"))
+    n = len(restarts)
+    code = s.mic_setup_main(["install", "{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}", out], make())
+    r = json.load(open(out))
+    t.ok("a mic that can't have it: clear message, nothing left", code == 1 and "doesn't allow" in r["error"] and
+         not _key(w, root, s._CLSID_KEY) and not os.path.exists(prog), r)
+    t.ok("a wrong mic id is refused", s.mic_setup_main(["install", "..\\..\\Run", out], make()) == 1)
+    t.ok("backups don't carry the mic choice to another PC", not {"play_via", "fx_mic", "hear_on"} & set(s.BACKUP_SETTINGS) and
+         "send_vol" in s.BACKUP_SETTINGS)
+
+    # ---- the sound: a pretend add-on that takes 10 ms at a time from the same kind of shared memory
+    s.MICFX_SHM = "Local\\SprTest%d" % os.getpid()
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateFileMappingW.restype = k32.MapViewOfFile.restype = ctypes.c_void_p
+    k32.CreateFileMappingW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_wchar_p]
+    k32.MapViewOfFile.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_size_t]
+    size, N = 88 + 96000 * 8 * 4, 96000
+    view = k32.MapViewOfFile(k32.CreateFileMappingW(ctypes.c_void_p(-1), None, 4, 0, size, s.MICFX_SHM), 6, 0, 0, size)
+    head = np.ctypeslib.as_array((ctypes.c_uint32 * 4).from_address(view))
+    pos = np.ctypeslib.as_array((ctypes.c_longlong * 3).from_address(view + 16))
+    got, on = [], {"run": True, "live": True, "gaps": 0}
+
+    def engine(rate, ch):
+        head[:] = 0x4D525053, 1, rate, ch
+        ring = np.ctypeslib.as_array((ctypes.c_float * (N * ch)).from_address(view + 88)).reshape(N, ch)
+        nxt = time.perf_counter()
+        while on["run"]:
+            nxt += 0.01
+            time.sleep(max(0, nxt - time.perf_counter()))
+            if not on["live"]:
+                continue
+            a, b = int(pos[1]), int(pos[0])
+            take = min(rate // 100, b - a) if 0 <= b - a <= N else 0
+            if take > 0:
+                got.append(ring[np.arange(a, a + take) % N].copy())
+            pos[1], pos[2] = (a if take >= 0 and 0 <= b - a <= N else b) + take, pos[2] + 1
+    st = dict(s.DEFAULTS, play_via="mic")
+    said = []
+    player = s.MicPlayer(st, s.Soundpad(), said.append)
+    x = np.stack([8000 * np.sin(2 * np.pi * 440 * np.arange(48000) / 48000)] * 2, 1).astype(np.int16)
+    wav = os.path.join(tmp, "tone.wav")
+    s.write_wav16(wav, x, 48000)
+    pos[0] = pos[1] = N - 500                                   # so it wraps around the end of the ring
+    th = threading.Thread(target=engine, args=(48000, 1), daemon=True)
+    th.start()
+    player.play(wav, speakers=False)
+    time.sleep(1.5)
+    y = np.concatenate(got)[:, 0] if got else np.zeros(1)
+    t.ok("the whole clip arrives in the mic, unchanged", len(y) == 48000 and np.abs(y - x[:, 0] / 32768).max() < 1e-4,
+         (len(y), said))
+    got.clear()
+    st["send_vol"] = 50
+    player.play(wav, speakers=False)
+    time.sleep(0.4)
+    player.stop()
+    time.sleep(0.05)
+    n = sum(map(len, got))
+    time.sleep(0.3)
+    t.ok("volume for others works", got and abs(np.abs(np.concatenate(got)).max() - 4000 / 32768) < 0.002)
+    t.ok("stop is immediate", 0.2 * 48000 < n < 0.5 * 48000 and sum(map(len, got)) == n, (n, sum(map(len, got))))
+    got.clear()
+    st["send_vol"] = 100
+    quiet = os.path.join(tmp, "quiet.wav")
+    s.write_wav16(quiet, x // 8, 48000)
+    player.play(wav, speakers=False)
+    time.sleep(0.3)
+    player.play(quiet, speakers=False)
+    time.sleep(1.4)
+    y = np.abs(np.concatenate(got)[:, 0])
+    t.ok("a new clip replaces the one playing", 47000 < len(y) - np.nonzero(y > 0.05)[0].max() <= 48100, len(y))
+    got.clear()
+    on["live"] = False
+    time.sleep(0.4)
+    player.play(wav, speakers=False)
+    time.sleep(0.5)
+    on["live"] = True
+    time.sleep(1.0)
+    n = sum(map(len, got))
+    t.ok("nobody using the mic: the clip moves on instead of waiting", 0.2 * 48000 < n < 0.75 * 48000, n)
+    on["run"] = False
+    th.join()
+    t.ok("sound is converted to the mic's own format", s.to_format(x, 48000, 16000, 1).shape == (16000, 1) and
+         abs(np.abs(s.to_format(x, 48000, 44100, 2)).max() - 8000 / 32768) < 0.001)
+
+    # ---- hearing it yourself: the real Windows calls, with silence
+    if s.default_endpoint(0)[0]:
+        s.write_wav16(wav, np.zeros((24000, 2), np.int16), 48000)
+        begin = time.time()
+        import ctypes as c
+        c.windll.ole32.CoInitializeEx(None, 0)
+        player.to_speakers(player.turn, *player.load(wav))
+        t.ok("plays on your own speakers, at normal speed", 0.4 < time.time() - begin < 1.5 and not said, (time.time() - begin, said))
+    else:
+        t.skip("plays on your own speakers", "this PC has no speaker right now")
+    t.ok("mics and speakers are listed with their ids", all(i.startswith("{0.0.1") for i, _ in s.endpoints(1)) and
+         all(i.startswith("{0.0.0") for i, _ in s.endpoints(0)))
+
+    # ---- in the app
+    s.endpoints = lambda flow: [(ids["soundpad"], "Mic A"), (ids["plain"], "Mic B")] if flow else [("{0.0.0}.x", "Spk")]
+    s.default_endpoint = lambda flow: s.endpoints(flow)[0]
+    s.write_wav16(wav, x, 48000)
+    app, run = make_app(s, clips=[{"path": wav, "title": "Tone", "hotkey": "ctrl+alt+1"}])
+    run(0.8)
+    t.ok("Soundpad is still the default", app.sp is app.soundpad and "Soundpad" in app.sp_status.get(), app.sp_status.get())
+
+    def walk(x):
+        for c_ in x.winfo_children():
+            yield c_
+            yield from walk(c_)
+
+    def text(x):
+        try:
+            return str(x.cget("text"))
+        except Exception:
+            return ""
+
+    def settings(via=None, mic=None, vol=None):
+        app.change_keys()
+        win = [x for x in app.root.winfo_children() if x.winfo_class() == "Toplevel"][-1]
+        nb = next(x for x in walk(win) if x.winfo_class() == "TNotebook")
+        nb.select(2)
+        run(0.1)
+        if via:
+            next(x for x in walk(win) if x.winfo_class() == "TRadiobutton" and text(x).startswith(via)).invoke()
+        if mic:
+            box = next(x for x in walk(win) if x.winfo_class() == "TCombobox" and "Mic A" in x.cget("values"))
+            box.set(mic)
+            box.event_generate("<<ComboboxSelected>>")
+        if vol:
+            next(x for x in walk(win) if isinstance(x, s.Slider)).set(vol)
+        run(0.1)
+        return win, lambda label: next(x for x in walk(win) if x.winfo_class() == "TButton" and text(x) == label).invoke()
+    before = len(fake["cmds"])
+    win, press = settings("Straight")
+    fake["answer"] = False
+    press("Save")
+    run(0.3)
+    t.ok("saying No changes nothing", not fake["setup"] and app.st["play_via"] == "soundpad")
+    fake["answer"], fake["setup_says"] = True, {"ok": False, "error": "nope"}
+    settings("Straight")[1]("Save")
+    run(1, lambda: any("nope" in m[1] for m in fake["msgs"]))
+    t.ok("if it fails, Soundpad keeps working", app.st["play_via"] == "soundpad" and app.sp is app.soundpad and
+         any("nope" in m[1] for m in fake["msgs"]))
+    fake["setup_says"] = {"ok": True}
+    settings("Straight", "Mic B", vol=40)[1]("Save")
+    run(2, lambda: "Playing into" in app.sp_status.get())
+    t.ok("switching puts it on the picked mic and says so", app.st["play_via"] == "mic" and app.st["fx_mic"] == ids["plain"] and
+         fake["setup"][-1] == ("install", ids["plain"]) and "✓" in app.sp_status.get() and app.st["hear_vol"] == 40 and
+         "It works" in fake["msgs"][-1][1], (app.sp_status.get(), fake["msgs"][-1]))
+    played = []
+    app.mic_player.play = lambda p, a=True, b=True: played.append((p, a, b))
+    fake["cmds"].clear()
+    app.tree.selection_set("0")
+    app.play_selected()
+    fake["keys"]["ctrl+alt+1"]() if "ctrl+alt+1" in fake["keys"] else [f() for k, f in fake["keys"].items() if "1" in str(k)][:1]
+    run(1, lambda: len(played) > 1)
+    t.ok("Play and hotkeys use the mic, not Soundpad", len(played) == 2 and played[0] == (wav, True, True) and
+         not any("DoPlay" in c_ for c_ in fake["cmds"]), (played, fake["cmds"]))
+    n = len(fake["setup"])
+    settings()[1]("Save")
+    run(0.3)
+    t.ok("saving Settings again doesn't ask again", len(fake["setup"]) == n)
+    app.quit()
+    app, run = make_app_again(s)
+    run(0.8)
+    t.ok("it's remembered after a restart", app.direct and app.st["fx_mic_name"] == "Mic B")
+    fake["heard"] = "the mic stayed quiet"
+    fake["setup"].append(("removed", ""))                       # e.g. a Windows update took it off
+    app.sp_now()
+    run(1, lambda: "missing" in app.sp_status.get())
+    t.ok("says so when the add-on has gone missing", "missing" in app.sp_status.get(), app.sp_status.get())
+    settings("Soundpad")[1]("Save")
+    run(2, lambda: not app.direct)
+    t.ok("switching back removes it", app.st["play_via"] == "soundpad" and fake["setup"][-1][0] == "remove" and
+         app.sp is app.soundpad and app.st["fx_mic"] == "")
+    settings("Straight", "Mic A")[1]("Save")
+    run(2, lambda: len(fake["setup"]) and fake["setup"][-1][0] == "remove" and not app.direct)
+    t.ok("if Windows blocks it, it offers to switch back", not app.direct and any("didn't come through" in m[1] for m in fake["msgs"]))
+    t.ok("no errors along the way", not [m for m in fake["msgs"] if m[0] == "showerror" and "nope" not in m[1]], fake["msgs"][-3:])
+    app.quit()
+
+
+def _key(w, root, path):
+    try:
+        w.CloseKey(w.OpenKey(root, path))
+        return True
+    except OSError:
+        return False
+
+
+def make_app_again(s):
+    """Starts the app with the settings the last one left."""
+    app = s.App()
+
+    def run(secs, until=None):
+        end = time.time() + secs
+        while time.time() < end and not (until and until()):
+            app.root.update()
+            time.sleep(0.01)
+        return until() if until else True
+    return app, run
+
+
 def group_oldexe(t):
     """Starts the real app from the new code inside each old exe."""
     src = open(SRC, encoding="utf-8").read()
@@ -1056,6 +1333,15 @@ def main():
             res = json.load(open(os.path.join(data, "probe.json")))
         except Exception as e:
             res = {"crash": repr(e)}
+        try:                                             # the admin helper, asked to do nothing
+            res["helper"] = os.path.join(data, "check.json")
+            with open(os.path.join(app, "soundpad_recorder.py"), "w", encoding="utf-8") as f:
+                f.write(src[:src.index('VERSION = "')] + 'VERSION = "999.0"' + src[src.index('"', src.index('VERSION = "') + 11) + 1:])
+            run_hidden(exe, dict(os.environ, APPDATA=data), 40, f'--mic-setup check - "{res["helper"]}"')
+            helper = json.load(open(res["helper"])) == {"ok": True}
+        except Exception as e:
+            helper = repr(e)
+        t.ok(f"mic setup helper starts inside {name}", helper is True, helper)
         t.ok(f"app runs inside {name}", "crash" not in res and "Listening:" in res["listen"] and res["restored"] == 1
              and res["effects"] == res["presets"] and not res["errors"], res)
 

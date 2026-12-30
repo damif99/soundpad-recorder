@@ -10,7 +10,7 @@
 
 > ⚠️ **Don't use the green "Code → Download ZIP" button** — that's the source code, not the app, and it can't update itself. Use the **Releases** link above.
 
-No Python or anything else to install. You only need **Soundpad (Steam)** set up as your mic as usual, on Windows 10 or 11.
+No Python or anything else to install. You need Windows 10 or 11 and **Soundpad (Steam)** set up as your mic as usual, or the new [play without Soundpad](#play-without-soundpad-beta) option.
 
 > Windows may say *"Windows protected your PC"* because the app isn't code-signed. Click **More info → Run anyway**.
 
@@ -54,6 +54,18 @@ Right-click a clip in the list to **Play**, **Set hotkey**, **Clear hotkey**, **
 **Rename:** right-click → *Rename…* (or **F2**). Renames the file too and updates Soundpad.
 **Search:** type in the box above the list (**Ctrl+F**, Esc clears).
 **Drag & drop:** drag mp3 / wav / m4a / flac / wma files (or a folder) onto the window, or click **Import audio…**. They get a hotkey like any clip. (.ogg needs Microsoft's free *Web Media Extensions*.)
+
+### Play without Soundpad (beta)
+
+*Settings → Playback → Straight into my mic, without Soundpad*. Pick your mic and press *Save*: Windows asks for permission once and all sound cuts out for a few seconds, so don't do it in a call or a game. The app then plays a short beep into the mic to check that it works.
+
+- Keep your normal mic selected in Discord and games. There's no virtual cable.
+- Choose where you hear clips, and how loud they are for you and for others, on the same tab.
+- Sounds you play from Soundpad itself don't reach that mic while this is on.
+- It works by adding a small audio effect to your mic. The effect isn't code-signed, so Windows may block it on some PCs. If the beep doesn't come through, the app offers to switch back.
+- **Before deleting the app, switch back to *Soundpad (default)***. That removes the effect and puts your mic back as it was.
+
+### More
 
 **What to record** (*Settings → Recording*): *Everything you hear* (default), *Only this app* (e.g. just a game or `chrome.exe`), or *Everything except this app* (e.g. leave `Discord.exe` voices out of your clips). Needs Windows 10 (2004) or newer.
 
@@ -101,6 +113,7 @@ The current version is shown in the window title. You only need the full zip aga
 
 - **Hotkeys don't work while a game is focused** → right-click the exe → *Run as administrator*.
 - **"Nothing to save"** → nothing was playing on your PC in the last few seconds.
+- **"Mic add-on is missing"** → open *Settings → Playback* and press *Save* to put it back (a Windows update or another sound app can take it off).
 - **"Soundpad: NOT running"** → open Soundpad from Steam (the app tries to start it for you).
 - It records your **Windows default speaker** and follows it when you switch. To always record one speaker, pick it in *Settings → Recording → Speaker to record*.
 - Crash details are saved to `%APPDATA%\SoundpadRecorder\crash.log`.

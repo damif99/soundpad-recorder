@@ -8,7 +8,8 @@ buffer. Press a hotkey to SAVE THE LAST N SECONDS:
 The clip is saved as .wav, added to Soundpad, and bound to the next free hotkey
 (Ctrl+Alt+1, 2, ...) that plays it through Soundpad (speakers + mic).
 
-Requires Soundpad to be running (Steam version) - uses its remote-control pipe.
+Plays through Soundpad (Steam version, via its remote-control pipe), or straight into the mic
+with its own add-on (Settings -> Playback).
 """
 import collections
 import ctypes
@@ -32,7 +33,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 APP_NAME = "Soundpad Recorder"
-VERSION = "1.24.1"        # bump this before running make_update.py
+VERSION = "1.25"          # bump this before running make_update.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SoundpadRecorder")
 STATE_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -77,6 +78,12 @@ DEFAULTS = {
     "pool_hold": [],                 # ... as set in the two boxes (hold_boxes)
     "pool_keys": "both",             # ... and what comes after (KEY_SETS)
     "pool_block": [],                # the recorded keys
+    "play_via": "soundpad",          # "soundpad" | "mic" (our own add-on on the mic, no Soundpad needed)
+    "fx_mic": "",                    # the mic it's on: Windows' device id ...
+    "fx_mic_name": "",               # ... and name
+    "hear_on": "",                   # speaker you hear clips on ("" = Windows' default), "mic" only
+    "hear_vol": 100,                 # how loud you hear them, %
+    "send_vol": 100,                 # how loud others hear them, %
     "clips": [],                     # [{"path":..., "title":..., "hotkey":...}]
 }
 OBSOLETE_KEYS = ("record_key", "stop_key", "max_seconds")
@@ -412,7 +419,8 @@ class App:
         except OSError:                          # e.g. the drive is unplugged: still open
             lost_dir, self.st["save_dir"] = self.st["save_dir"], DEFAULTS["save_dir"]
             os.makedirs(self.st["save_dir"], exist_ok=True)
-        self.sp = Soundpad()
+        self.soundpad = Soundpad()
+        self.mic_player = MicPlayer(self.st, self.soundpad, lambda e: self.set_status(e, "orange"))
         self.ui_q = queue.Queue()
         self.hotkey_handles = []
         self.buffer = None
@@ -488,6 +496,16 @@ class App:
             self.root.after(1, lambda: show_ready(self.root))
         if self.st.get("auto_update_check", True) and getattr(sys, "frozen", False):
             self.root.after(3000, lambda: self.check_online(silent=True))
+
+    @property
+    def direct(self):
+        """True when clips play straight into the mic instead of through Soundpad."""
+        return self.st.get("play_via") == "mic"
+
+    @property
+    def sp(self):
+        """Whatever plays the clips: Soundpad, or our own player with the same methods."""
+        return self.mic_player if self.direct else self.soundpad
 
     def announce_updates(self):
         """After an update, show one 'What's new' popup per new version. Never on a fresh install."""
@@ -734,7 +752,7 @@ class App:
         self.restart_into_update(ver)
 
     def ensure_soundpad(self):
-        if self.sp.alive():
+        if self.direct or self.sp.alive():
             return
         import subprocess
         try:
@@ -758,7 +776,7 @@ class App:
             f"  {keyname(s['clip_a_key'])}  =  save the last {s['clip_a_seconds']} seconds\n"
             f"  {keyname(s['clip_b_key'])}  =  save the last {s['clip_b_seconds']} seconds\n"
             f"  {keyname(s['rec_start_key'])} / {keyname(s['rec_stop_key'])}  =  manual record start / stop\n"
-            f"  {keyname(s['stop_all_key'])}  =  stop whatever Soundpad is playing\n\n"
+            f"  {keyname(s['stop_all_key'])}  =  stop the clip that's playing\n\n"
             "Right-click a clip to play, edit (trim / volume / fades), rename, change its hotkey or delete it. "
             "Shift/Ctrl+click (or Ctrl+A) to select several and delete them at once.\n\n"
             "Got sound files already? Drag them (or a folder) onto the window.\n"
@@ -766,10 +784,11 @@ class App:
             "your friend drags onto their app.\n"
             "Closing the window keeps the app in the tray so hotkeys still work.\n\n"
             "Want a desktop shortcut? More ▾ → Create desktop shortcut.\n\n"
-            "Each saved clip is added to Soundpad automatically and gets its own "
+            "Each saved clip is added to the list automatically and gets its own "
             "hotkey (Ctrl+Alt+1, Ctrl+Alt+2, ...). Press it to play the clip through "
             "your mic in Discord / games.\n\n"
-            "Needs: Soundpad (Steam) running, and Soundpad set up as your mic as usual.\n"
+            + ("Clips play straight into your mic (Settings → Playback).\n" if self.direct else
+               "Needs: Soundpad (Steam) running, and Soundpad set up as your mic as usual.\n") +
             "Tip: if hotkeys don't work while a game is focused, right-click the app "
             "and 'Run as administrator'.\n\n"
             f"Clips are saved to:\n{s['save_dir']}"))
@@ -1495,14 +1514,19 @@ class App:
         self._auto_stop = False
         self.stop_manual()
 
-    def check_soundpad(self):
+    def sp_now(self):
         def work():
             try:
-                xml = self.sp.send("GetSoundlist()", retries=1)
+                xml = self.soundpad.send("GetSoundlist()", retries=1)
                 ok = True
             except Exception:
                 xml, ok = "", False
-            self.ui_q.put(("sp", "Soundpad: connected ✓" if ok else "Soundpad: NOT running ✗"))
+            if self.direct:
+                text = ("Playing into your mic ✓" if addon_on_mic(self.st["fx_mic"])
+                        else "Mic add-on is missing ✗  (Settings → Playback)")
+            else:
+                text = "Soundpad: connected ✓" if ok else "Soundpad: NOT running ✗"
+            self.ui_q.put(("sp", text))
             try:
                 keys = soundpad_hotkeys(xml) if ok else self.sp_keys
                 if keys != self.sp_keys:
@@ -1511,6 +1535,9 @@ class App:
             except Exception as e:
                 print("soundpad hotkeys:", e)
         threading.Thread(target=work, daemon=True).start()
+
+    def check_soundpad(self):
+        self.sp_now()
         self.root.after(5000, self.check_soundpad)
 
     # ----------------------------------------------------------- hotkeys
@@ -1652,7 +1679,7 @@ class App:
         self.ui_q.put(("refresh",))
         try:
             self.sp.add(path)
-            self.set_status(f"Saved {secs:.1f}s → Soundpad  [{(hotkey or 'no hotkey').upper()}]", "green")
+            self.set_status(f"Saved {secs:.1f}s{'' if self.direct else ' → Soundpad'}  [{(hotkey or 'no hotkey').upper()}]", "green")
             sp_ok = True
         except Exception as e:
             self.set_status("Saved, but Soundpad not reachable - will add on first play", "orange")
@@ -1777,8 +1804,9 @@ class App:
             names = "\n".join(f"  • {c['title']}" for c in clips[:8])
             more = f"\n  ...and {len(clips) - 8} more" if len(clips) > 8 else ""
             question = f"Delete these {len(clips)} clips?\n\n{names}{more}"
-        if not messagebox.askyesno("Delete", question + "\n\nThey'll be removed from Soundpad "
-                                   "and the .wav files moved to the Recycle Bin." + note):
+        if not messagebox.askyesno("Delete", question + ("\n\nThe .wav files are moved to the Recycle Bin." if self.direct else
+                                               "\n\nThey'll be removed from Soundpad "
+                                               "and the .wav files moved to the Recycle Bin.") + note):
             return
         # drop from our list right away; Soundpad + file cleanup in background
         for c in clips:
@@ -1820,7 +1848,65 @@ class App:
                  ("clip_b_key", "Save last clip B"),
                  ("rec_start_key", "Manual record: START"),
                  ("rec_stop_key", "Manual record: STOP"),
-                 ("stop_all_key", "Stop Soundpad playback")]
+                 ("stop_all_key", "Stop playback")]
+
+    # ------------------------------------------- Soundpad, or straight into the mic
+    def switch_player(self, via, mic=("", ""), parent=None):
+        """Change how clips play. Putting the add-on on a mic (or off again) needs Windows' admin OK."""
+        parent = parent or self.root
+        if getattr(self, "_switching", False):
+            return
+        on = via == "mic"
+        if not messagebox.askyesno("Playback", (
+                f"Put the mic add-on on this mic?\n\n  {mic[1]}\n\n"
+                "• Windows asks for permission once\n"
+                "• All sound on your PC cuts out for a few seconds, so don't do this in a call or a game\n"
+                "• Sounds you play in Soundpad itself won't reach this mic until you switch back\n\n"
+                "Switching back to Soundpad puts your mic back exactly as it was." if on else
+                "Switch back to Soundpad and take the add-on off your mic?\n\n"
+                "Windows asks for permission once, and all sound cuts out for a few seconds."), parent=parent):
+            return
+        self._switching = True
+        self.set_status("Changing your mic... say Yes if Windows asks", "orange")
+
+        def work():
+            try:
+                r = run_mic_setup("install" if on else "remove", mic[0])
+                if r.get("ok") and on:
+                    r["heard"] = mic_check(mic[0])
+            except Exception as e:
+                r = {"ok": False, "error": str(e)}
+            self.ui_q.put(("call", lambda: self.player_switched(on, mic, r)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def player_switched(self, on, mic, r):
+        self._switching = False
+        if not r.get("ok"):
+            self.set_status("Playback wasn't changed", "orange")
+            if not r.get("cancelled"):
+                messagebox.showerror("Playback", f"Your mic couldn't be changed:\n{r.get('error')}\n\n"
+                                     "Clips play the way they did before.")
+            return
+        self.mic_player.stop()
+        self.st["play_via"] = "mic" if on else "soundpad"
+        self.st["fx_mic"], self.st["fx_mic_name"] = mic if on else ("", "")
+        save_state(self.st)
+        self.refresh_player_status()
+        if not on:
+            self.set_status("Clips play through Soundpad again ✓", "green")
+            threading.Thread(target=self.ensure_soundpad, daemon=True).start()
+        elif r.get("heard") == "yes":
+            self.set_status("Clips now play straight into your mic ✓", "green")
+            messagebox.showinfo("Playback", f"It works: a test beep came through {mic[1]}.\n\n"
+                                "In Discord and games, keep that mic selected as usual.")
+        elif messagebox.askyesno("Playback", (
+                f"The add-on is on {mic[1]}, but the test beep didn't come through ({r.get('heard')}).\n\n"
+                "Windows may be blocking it on this PC.\n\nSwitch back to Soundpad?")):
+            self.switch_player("soundpad")
+
+    def refresh_player_status(self):
+        self.sp_status.set("Checking...")
+        self.sp_now()
 
     def pause_hotkeys(self):
         """Unhook every hotkey (so pressing keys while rebinding triggers nothing)."""
@@ -1880,8 +1966,8 @@ class App:
         win.transient(self.root)
         nb = ttk.Notebook(win)
         nb.grid(row=0, column=0, padx=0, pady=(6, 0), sticky="nswe")
-        tab_keys, tab_rec, tab_app = (ttk.Frame(nb, padding=(0, 6)) for _ in range(3))
-        for tab, title in ((tab_keys, "Hotkeys"), (tab_rec, "Recording"), (tab_app, "App")):
+        tab_keys, tab_rec, tab_play, tab_app = (ttk.Frame(nb, padding=(0, 6)) for _ in range(4))
+        for tab, title in ((tab_keys, "Hotkeys"), (tab_rec, "Recording"), (tab_play, "Playback"), (tab_app, "App")):
             nb.add(tab, text=title)
             tab.columnconfigure(0, weight=1)
         pending = {k: self.st.get(k) or "" for k, _ in self.BASE_KEYS}
@@ -2181,6 +2267,80 @@ class App:
                        f"Windows is using: {now or 'no speaker'}"
                   ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
+        # ---- how clips play
+        via_box = section(tab_play, 0, "Play clips through")
+        via = tk.StringVar(value=self.st["play_via"])
+        ttk.Radiobutton(via_box, text="Soundpad (default)", value="soundpad", variable=via,
+                        command=lambda: show_via()).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Radiobutton(via_box, text="Straight into my mic, without Soundpad (beta)", value="mic", variable=via,
+                        command=lambda: show_via()).grid(row=1, column=0, columnspan=3, sticky="w", pady=(3, 0))
+        try:
+            mics, mic_now = endpoints(1), default_endpoint(1)
+        except Exception:
+            mics, mic_now = [], ("", "")
+        old_mic = (self.st["fx_mic"], self.st["fx_mic_name"])
+        if old_mic[0] and old_mic[0] not in [m[0] for m in mics]:
+            mics.insert(0, old_mic)                 # unplugged right now: keep the choice
+        mic = tk.StringVar(value=old_mic[1] or mic_now[1])
+        ttk.Label(via_box, text="My mic:").grid(row=2, column=0, sticky="w", padx=(22, 0), pady=(8, 0))
+        mic_pick = ttk.Combobox(via_box, textvariable=mic, values=[m[1] for m in mics], state="readonly", width=44)
+        mic_pick.grid(row=2, column=1, sticky="w", padx=8, pady=(8, 0))
+        test_btn = ttk.Button(via_box, text="Test", width=8, command=lambda: test_mic())
+        test_btn.grid(row=2, column=2, pady=(8, 0))
+        mic_lbl = ttk.Label(via_box, foreground=C["muted"], justify="left", wraplength=560)
+        mic_lbl.grid(row=3, column=0, columnspan=3, sticky="w", padx=(22, 0), pady=(6, 0))
+
+        hear_box = section(tab_play, 1, "Sound", "Only for \"Straight into my mic\". Soundpad has its own volume")
+        hear = tk.StringVar(value=self.st["hear_on"] or follow)
+        ttk.Label(hear_box, text="Hear clips on:").grid(row=0, column=0, sticky="w")
+        hear_pick = ttk.Combobox(hear_box, textvariable=hear, state="readonly", width=44, values=[follow] + speakers)
+        hear_pick.grid(row=0, column=1, columnspan=2, sticky="w", padx=8)
+        vols = {}
+        for r, (k, label) in enumerate((("hear_vol", "How loud for you:"), ("send_vol", "How loud for others:")), 1):
+            vols[k] = tk.DoubleVar(value=self.st[k])
+            ttk.Label(hear_box, text=label).grid(row=r, column=0, sticky="w", pady=(8, 0))
+            Slider(hear_box, 0, 100, vols[k], length=240, bg=C["panel"]).grid(row=r, column=1, sticky="w", padx=8, pady=(8, 0))
+            shown = ttk.Label(hear_box, width=5, foreground=C["muted"])
+            shown.grid(row=r, column=2, sticky="w", pady=(8, 0))
+
+            def show_vol(*a, v=vols[k], lbl=shown):
+                lbl.config(text=f"{v.get():.0f}%")
+            vols[k].trace_add("write", show_vol)
+            show_vol()
+
+        def picked_mic():
+            return next((m for m in mics if m[1] == mic.get()), ("", ""))
+
+        def show_via():
+            on = via.get() == "mic"
+            mic_pick.config(state="readonly" if on else "disabled")
+            ready = on and self.direct and picked_mic()[0] == self.st["fx_mic"]
+            test_btn.config(state="normal" if ready else "disabled")
+            mic_lbl.config(text=(
+                "" if not on else
+                "On ✓  Keep this mic selected in Discord and games. Test plays a short beep into it." if ready
+                and addon_on_mic(self.st["fx_mic"]) else
+                "The add-on is missing from this mic. Press Save to put it back." if ready else
+                "Press Save to set it up. Windows asks for permission once, and sound cuts out for a few seconds."))
+        mic_pick.bind("<<ComboboxSelected>>", lambda e: (show_via(), mic_pick.selection_clear()))
+
+        def test_mic():
+            test_btn.config(state="disabled", text="...")
+
+            def done(result):
+                if win.winfo_exists():
+                    test_btn.config(state="normal", text="Test")
+                    mic_lbl.config(text="It works ✓  The beep came through your mic." if result == "yes" else
+                                   f"The beep didn't come through ({result}).")
+
+            def work():
+                try:
+                    result = mic_check(self.st["fx_mic"])
+                except Exception as e:
+                    result = str(e)
+                self.ui_q.put(("call", lambda: done(result)))
+            threading.Thread(target=work, daemon=True).start()
+
         folder = tk.StringVar(value=self.st["save_dir"])
         fr = section(tab_rec, 2, "New clips")
         ttk.Label(fr, text="Save in:").grid(row=0, column=0, sticky="w")
@@ -2213,6 +2373,12 @@ class App:
                 src.set("all")
                 spk.set(follow)
                 auto_norm.set(DEFAULTS["auto_normalize"])
+            elif tab == 2:
+                via.set(DEFAULTS["play_via"])
+                hear.set(follow)
+                for k, v in vols.items():
+                    v.set(DEFAULTS[k])
+                show_via()
             else:
                 for v, k in ((pop, "notify_popup"), (snd, "notify_sound"), (to_tray, "close_to_tray"),
                              (auto_upd, "auto_update_check")):
@@ -2274,12 +2440,21 @@ class App:
             source = src.get() if app_name else "all"
             self.st["rec_device"] = "" if spk.get() == follow else spk.get()
             self.st["rec_source"], self.st["rec_app"] = source, app_name   # audio thread restarts within ~3 s
+            self.st["hear_on"] = "" if hear.get() == follow else hear.get()
+            for k, v in vols.items():
+                self.st[k] = int(round(v.get()))
             save_state(self.st)
             if self.buffer:
                 self.buffer.keep = self.keep_seconds()
             self.update_keys_label()
             self.refresh_list()
+            new_via, new_mic = via.get(), picked_mic()
             close()
+            if new_via == "mic" and not new_mic[0]:
+                messagebox.showinfo("Playback", "Pick your mic first (Settings → Playback).")
+            elif new_via != self.st["play_via"] or (new_via == "mic" and (
+                    new_mic[0] != self.st["fx_mic"] or not addon_on_mic(new_mic[0]))):
+                self.switch_player(new_via, new_mic)
 
         auto_upd = tk.BooleanVar(value=self.st.get("auto_update_check", True))
         to_tray = tk.BooleanVar(value=self.st.get("close_to_tray", True))
@@ -2303,7 +2478,7 @@ class App:
                     cb.state(["disabled"])
             on_card(box)
 
-        for card in (keys_box, pool_box, len_box, src_box, fr):
+        for card in (keys_box, pool_box, len_box, src_box, via_box, hear_box, fr):
             on_card(card)
         bottom = ttk.Frame(win, padding=(12, 10, 12, 12))
         bottom.grid(row=1, column=0, sticky="we")
@@ -2313,6 +2488,7 @@ class App:
         win.protocol("WM_DELETE_WINDOW", close)
         refresh_buttons()
         show_pool()
+        show_via()
         show_ready(win)
 
     # ------------------------------------------------------------- tray
@@ -2581,6 +2757,7 @@ class App:
 
     def quit(self):
         self._closing = True
+        self.mic_player.stop()
         if self.tray:
             self.tray.close()
         try:
@@ -2918,6 +3095,11 @@ CHANGELOG = {
               "• If an update ever fails to start again, the app now goes back to the\n"
               "   version built into it by itself instead of crashing",
     "1.24.1": "• The More menu and the right-click menu now match the rest of the app",
+    "1.25": "• New (beta): clips can play straight into your mic, without Soundpad\n"
+            "   - turn it on in Settings → Playback. Soundpad stays the default\n"
+            "   - Windows asks for permission once, and sound cuts out for a few seconds\n"
+            "   - pick where you hear clips, and how loud they are for you and for others\n"
+            "   - switching back to Soundpad puts your mic back as it was",
     "1.24": "• New look for the main window: clearer status, more room for clip names\n"
             "• Settings: cleaner tabs, and the next hotkeys are shown as keys\n"
             "• The update bar isn't yellow any more: yellow is only for favorites",
@@ -3616,6 +3798,8 @@ def already_running():
 
 
 def main():
+    if "--mic-setup" in sys.argv:           # our own admin helper (see run_mic_setup)
+        raise SystemExit(mic_setup_main(sys.argv[sys.argv.index("--mic-setup") + 1:]))
     # after "Install update" the old window may take a moment to close
     tries = 50 if "--restart" in sys.argv else 1
     for i in range(tries):
@@ -3776,7 +3960,8 @@ PACK_EXT = ".sprclips"             # the same kind of file, with only some clips
 BACKUP_FORMAT = 1
 MAX_CLIP_BYTES = 300_000_000       # refuse nonsense sizes in files that come from someone else
 # only settings that make sense on another PC; never folders, clips or "already seen" flags
-BACKUP_SETTINGS = [k for k in DEFAULTS if k not in ("save_dir", "clips", "seen_help")]
+BACKUP_SETTINGS = [k for k in DEFAULTS if k not in ("save_dir", "clips", "seen_help",
+                                                    "play_via", "fx_mic", "fx_mic_name", "hear_on")]     # this PC only
 
 
 def _sha1(f):
@@ -5322,19 +5507,30 @@ def _mm_name(dev):
         _release(store)
 
 
-def output_devices():
-    """Names of the connected speakers / headphones."""
+def _mm_id(dev):
+    p = c_void_p()
+    _vcall(dev, 5, (POINTER(c_void_p),), byref(p))
+    try:
+        return ctypes.wstring_at(p.value)
+    finally:
+        _ole32.CoTaskMemFree.argtypes = [c_void_p]
+        _ole32.CoTaskMemFree.restype = None
+        _ole32.CoTaskMemFree(p)
+
+
+def endpoints(flow):
+    """[(id, name)] of the connected speakers / headphones (flow 0) or mics (flow 1)."""
     def work():
         enum, coll, out = _mm_enum(), c_void_p(), []
         try:
-            _vcall(enum, 3, (c_int, c_ulong, POINTER(c_void_p)), 0, 1, byref(coll))
+            _vcall(enum, 3, (c_int, c_ulong, POINTER(c_void_p)), flow, 1, byref(coll))
             n = c_uint()
             _vcall(coll, 3, (POINTER(c_uint),), byref(n))
             for i in range(n.value):
                 dev = c_void_p()
                 _vcall(coll, 4, (c_uint, POINTER(c_void_p)), i, byref(dev))
                 try:
-                    out.append(_mm_name(dev))
+                    out.append((_mm_id(dev), _mm_name(dev)))
                 finally:
                     _release(dev)
         finally:
@@ -5344,19 +5540,29 @@ def output_devices():
     return _in_com_thread(work) or []
 
 
-def default_output():
-    """Name of Windows' default speaker right now ("" if there is none)."""
+def default_endpoint(flow):
+    """(id, name) of Windows' default speaker (0) or mic (1) right now, ("", "") if there is none."""
     def work():
         enum, dev = _mm_enum(), c_void_p()
         try:
-            _vcall(enum, 4, (c_int, c_int, POINTER(c_void_p)), 0, 0, byref(dev))
-            return _mm_name(dev)
+            _vcall(enum, 4, (c_int, c_int, POINTER(c_void_p)), flow, 0, byref(dev))
+            return _mm_id(dev), _mm_name(dev)
         except OSError:
-            return ""
+            return "", ""
         finally:
             _release(dev)
             _release(enum)
-    return _in_com_thread(work) or ""
+    return _in_com_thread(work) or ("", "")
+
+
+def output_devices():
+    """Names of the connected speakers / headphones."""
+    return [name for _, name in endpoints(0)]
+
+
+def default_output():
+    """Name of Windows' default speaker right now ("" if there is none)."""
+    return default_endpoint(0)[1]
 
 
 class AppNotRunning(Exception):
@@ -5472,6 +5678,7 @@ class _PROPVARIANT_BLOB(Structure):
 
 
 IID_IAudioClient = _guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2")
+IID_IAudioRenderClient = _guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2")
 IID_IAudioCaptureClient = _guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317")
 _HANDLER_IIDS = {bytes(_guid(s)) for s in ("00000000-0000-0000-C000-000000000046",    # IUnknown
                                            "94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90",    # IAgileObject
@@ -5602,6 +5809,572 @@ class ProcessCapture:
             _release(client)
             if evt:
                 _k32.CloseHandle(evt)
+
+
+# ------------------------------------------------------- playing straight into the mic
+# A small Windows audio effect (micfx/sprmicfx.cpp, built into this file as MICFX_DLL) sits on the
+# mic. Windows runs it inside its own audio service, and it adds whatever we put in a piece of
+# shared memory to the mic, so every program that uses the mic hears it. With nothing to play, or
+# with this app closed, the mic passes through untouched.
+MICFX_CLSID = "{6F1C2D3A-5B7E-4E21-9A44-53D0A1C0FFEE}"
+MICFX_SHM = "Global\\SoundpadRecorderMicFx"
+_FX = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},"      # effect slots of a device
+_FX_MODES = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},7"
+_FX_OFF = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5"  # "disable all enhancements"
+_CAPTURE_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture"
+_OURS_KEY = r"SOFTWARE\SoundpadRecorder\MicAddon"
+_APO_KEY = r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects" + "\\" + MICFX_CLSID
+_CLSID_KEY = r"SOFTWARE\Classes\CLSID" + "\\" + MICFX_CLSID
+
+
+def _mic_guid(mic_id):
+    g = mic_id.rsplit(".", 1)[-1]
+    if not re.fullmatch(r"\{[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}", g):
+        raise ValueError("that isn't a mic")
+    return g
+
+
+def _reg_get(key, name):
+    import winreg
+    try:
+        return winreg.QueryValueEx(key, name)
+    except FileNotFoundError:
+        return None
+
+
+class MicSetup:
+    """Puts the add-on on a mic and takes it off again, remembering what was there before.
+    Runs as admin. The places it works in can be changed, so tests never touch the real ones."""
+
+    def __init__(self, root=None, prog=None, data=None, restart=None):
+        import winreg
+        self.reg = winreg
+        self.root = winreg.HKEY_LOCAL_MACHINE if root is None else root
+        self.prog = prog or os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "SoundpadRecorder")
+        self.data = data or os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "SoundpadRecorder")
+        self.restart = restart or restart_windows_audio
+
+    def fx_key(self, guid):              # admins may only read and set values here, so ask for just that
+        try:
+            return self.reg.OpenKey(self.root, f"{_CAPTURE_KEY}\\{guid}\\FxProperties", 0,
+                                    self.reg.KEY_QUERY_VALUE | self.reg.KEY_SET_VALUE)
+        except FileNotFoundError:
+            raise RuntimeError("this mic doesn't allow add-ons")
+
+    def attached(self):
+        try:
+            with self.reg.OpenKey(self.root, _OURS_KEY) as k:
+                return [self.reg.EnumValue(k, i)[0] for i in range(self.reg.QueryInfoKey(k)[1])]
+        except FileNotFoundError:
+            return []
+
+    def attach(self, guid):
+        r = self.reg
+        with self.fx_key(guid) as fx:
+            has = lambda n: _reg_get(fx, _FX + str(n)) is not None
+            new_style = any(has(n) for n in (5, 6, 7, 13, 14, 15))
+            if has(15):                              # a list of effects: join it
+                slot, val = _FX + "15", ([v for v in _reg_get(fx, _FX + "15")[0] if v != MICFX_CLSID] + [MICFX_CLSID], r.REG_MULTI_SZ)
+            elif (has(1) or has(2)) and not new_style:
+                slot, val = _FX + "2", (MICFX_CLSID, r.REG_SZ)       # the way older drivers do it
+            else:
+                slot, val = _FX + "7", (MICFX_CLSID, r.REG_SZ)
+            change = {slot: val}
+            if slot != _FX + "2" and _reg_get(fx, _FX_MODES) is None:
+                change[_FX_MODES] = (["{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"], r.REG_MULTI_SZ)
+            if (_reg_get(fx, _FX_OFF) or (0,))[0]:
+                change[_FX_OFF] = (0, r.REG_DWORD)
+            before = {n: _reg_get(fx, n) for n in change}
+            with r.CreateKey(self.root, _OURS_KEY) as k:             # saved before anything changes
+                r.SetValueEx(k, guid, 0, r.REG_SZ, json.dumps({"slot": slot, "before": before}))
+            for n, (v, kind) in change.items():
+                r.SetValueEx(fx, n, 0, kind, v)
+
+    def detach(self, guid):
+        r = self.reg
+        with r.OpenKey(self.root, _OURS_KEY, 0, r.KEY_QUERY_VALUE | r.KEY_SET_VALUE) as k:
+            saved = json.loads(_reg_get(k, guid)[0])
+            try:
+                with self.fx_key(guid) as fx:
+                    now = _reg_get(fx, saved["slot"])
+                    if now and MICFX_CLSID in now[0]:            # else someone replaced us: theirs to keep
+                        for n, old in saved["before"].items():
+                            if old:
+                                r.SetValueEx(fx, n, 0, old[1], old[0])
+                            elif _reg_get(fx, n):
+                                r.DeleteValue(fx, n)
+            except RuntimeError:
+                pass                                             # that mic no longer exists
+            r.DeleteValue(k, guid)
+
+    def files(self):
+        import base64
+        import hashlib
+        import zlib
+        dll = zlib.decompress(base64.b64decode(MICFX_DLL))
+        path = os.path.join(self.prog, f"sprmicfx-{hashlib.sha256(dll).hexdigest()[:10]}.dll")
+        os.makedirs(self.prog, exist_ok=True)
+        try:
+            with open(path, "rb") as f:
+                same = f.read() == dll
+        except OSError:
+            same = False
+        if not same:
+            with open(path, "wb") as f:
+                f.write(dll)
+        os.makedirs(self.data, exist_ok=True)                    # its log: Windows' audio service writes here
+        subprocess.run([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe"), self.data,
+                        "/grant", "*S-1-5-19:(OI)(CI)M", "/q"], capture_output=True, creationflags=0x08000000)
+        return path
+
+    def register(self, dll):
+        r = self.reg
+        for key, vals in ((_CLSID_KEY, {"": "Soundpad Recorder mic"}),
+                          (_CLSID_KEY + r"\InprocServer32", {"": dll, "ThreadingModel": "Both"}),
+                          (_APO_KEY, {"FriendlyName": "Soundpad Recorder mic", "Copyright": "Soundpad Recorder",
+                                      "MajorVersion": 1, "MinorVersion": 0, "Flags": 14, "MinInputConnections": 1,
+                                      "MaxInputConnections": 1, "MinOutputConnections": 1, "MaxOutputConnections": 1,
+                                      "MaxInstances": 0xFFFFFFFF, "NumAPOInterfaces": 1,
+                                      "APOInterface0": "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}"})):
+            with r.CreateKey(self.root, key) as k:
+                for n, v in vals.items():
+                    r.SetValueEx(k, n, 0, r.REG_SZ if isinstance(v, str) else r.REG_DWORD, v)
+
+    def install(self, guid):
+        for g in self.attached():
+            self.detach(g)
+        try:
+            with self.fx_key(guid):
+                pass                                 # may we write there at all?
+            self.register(self.files())
+            self.attach(guid)
+        except Exception:
+            self.remove()
+            raise
+        self.restart()
+
+    def remove(self):
+        for g in self.attached():
+            self.detach(g)
+        for key in (_CLSID_KEY + r"\InprocServer32", _CLSID_KEY, _APO_KEY, _OURS_KEY, _OURS_KEY.rsplit("\\", 1)[0]):
+            try:
+                self.reg.DeleteKey(self.root, key)
+            except OSError:
+                pass                                 # not there (or not only ours)
+        self.restart()
+        for folder, names in ((self.prog, r"sprmicfx-\w+\.dll"), (self.data, r"micfx\.log")):
+            for _ in range(10):                      # Windows may need a moment to let go of the file
+                left = [f for f in (os.listdir(folder) if os.path.isdir(folder) else []) if re.fullmatch(names, f)]
+                for f in left:
+                    try:
+                        os.remove(os.path.join(folder, f))
+                    except OSError:
+                        time.sleep(0.3)
+                if not left:
+                    break
+            try:
+                os.rmdir(folder)                     # only works when empty
+            except OSError:
+                pass
+
+
+def restart_windows_audio():
+    """So Windows loads (or lets go of) the add-on. Other audio services that were running come back too."""
+    script = ("$d=@(Get-Service AudioEndpointBuilder -DependentServices|?{$_.Status -eq 'Running'}|%{$_.Name});"
+              "Stop-Service AudioEndpointBuilder -Force;Start-Service AudioEndpointBuilder;Start-Service Audiosrv;"
+              "foreach($s in $d){Start-Service $s -ErrorAction SilentlyContinue};"
+              "if((Get-Service Audiosrv).Status -ne 'Running'){exit 1}")
+    ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, timeout=90,
+                      stdin=subprocess.DEVNULL, creationflags=0x08000000).returncode:
+        raise RuntimeError("Windows' sound didn't restart. Restart your PC to get it back.")
+
+
+def mic_setup_main(args, setup=None):
+    """The admin helper: --mic-setup install|remove|check <mic id or -> <result file>"""
+    action, mic, out = args[:3]
+    res = {"ok": True}
+    try:
+        if action != "check":
+            setup = setup or MicSetup()
+            setup.install(_mic_guid(mic)) if action == "install" else setup.remove()
+    except Exception as e:
+        res = {"ok": False, "error": str(e) or e.__class__.__name__}
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(res, f)
+    return 0 if res["ok"] else 1
+
+
+class _SHELLEXECUTEINFO(Structure):
+    _fields_ = [("cbSize", c_ulong), ("fMask", c_ulong), ("hwnd", c_void_p), ("lpVerb", c_wchar_p), ("lpFile", c_wchar_p),
+                ("lpParameters", c_wchar_p), ("lpDirectory", c_wchar_p), ("nShow", c_int), ("hInstApp", c_void_p),
+                ("lpIDList", c_void_p), ("lpClass", c_wchar_p), ("hkeyClass", c_void_p), ("dwHotKey", c_ulong),
+                ("hIcon", c_void_p), ("hProcess", c_void_p)]
+
+
+def run_mic_setup(action, mic_id="", verb="runas"):
+    """Runs this app again as admin, just for the mic change. Returns {"ok": ..., "error"/"cancelled": ...}"""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    out = os.path.join(DATA_DIR, "mic_setup.json")
+    if os.path.exists(out):
+        os.remove(out)
+    args = ([] if getattr(sys, "frozen", False) else [os.path.abspath(__file__)]) + ["--mic-setup", action, mic_id or "-", out]
+    info = _SHELLEXECUTEINFO(cbSize=sizeof(_SHELLEXECUTEINFO), fMask=0x40 | 0x400, lpVerb=verb, lpFile=sys.executable,
+                             lpParameters=subprocess.list2cmdline(args), nShow=0)
+    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    try:
+        if not _sh32.ShellExecuteExW(byref(info)):
+            if ctypes.get_last_error() == 1223:                  # said No to Windows' question
+                return {"ok": False, "cancelled": True, "error": "cancelled"}
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        os.environ.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
+    _k32.WaitForSingleObject.argtypes = [c_void_p, c_ulong]
+    done = _k32.WaitForSingleObject(info.hProcess, 150_000) == 0
+    _k32.CloseHandle.argtypes = [c_void_p]
+    _k32.CloseHandle(info.hProcess)
+    try:
+        with open(out, encoding="utf-8") as f:
+            res = json.load(f)
+        os.remove(out)
+        return res
+    except (OSError, ValueError):
+        return {"ok": False, "error": "it stopped halfway" if done else "it took too long"}
+
+
+def addon_on_mic(mic_id, root=None):
+    """Is our add-on on this mic right now? (Windows updates and other sound apps can take it off.)"""
+    import winreg
+    root = winreg.HKEY_LOCAL_MACHINE if root is None else root
+    try:
+        with winreg.OpenKey(root, _CLSID_KEY + r"\InprocServer32") as k:
+            if not os.path.exists(_reg_get(k, "")[0]):
+                return False
+        with winreg.OpenKey(root, f"{_CAPTURE_KEY}\\{_mic_guid(mic_id)}\\FxProperties", 0, winreg.KEY_QUERY_VALUE) as k:
+            return any(MICFX_CLSID in v[0] for v in (_reg_get(k, _FX + n) for n in ("2", "7", "15")) if v)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+class MicRing:
+    """The shared memory the add-on reads from. It exists only while some program uses the mic."""
+
+    HEAD, FRAMES = 88, 96000                         # must match ShmHeader in sprmicfx.cpp
+
+    def __init__(self):
+        self.map = self.view = None
+        self.beat, self.beat_at = None, 0.0
+
+    def open(self):
+        if self.view:
+            return True
+        _k32.OpenFileMappingW.restype = _k32.MapViewOfFile.restype = c_void_p
+        _k32.OpenFileMappingW.argtypes = [c_ulong, c_int, c_wchar_p]
+        _k32.MapViewOfFile.argtypes = [c_void_p, c_ulong, c_ulong, c_ulong, c_size_t]
+        self.map = _k32.OpenFileMappingW(6, 0, MICFX_SHM)
+        if self.map:
+            self.view = _k32.MapViewOfFile(self.map, 6, 0, 0, self.HEAD + self.FRAMES * 8 * 4)
+            if not self.view:
+                self.close()
+        return bool(self.view)
+
+    def close(self):
+        if self.view:
+            _k32.UnmapViewOfFile.argtypes = [c_void_p]
+            _k32.UnmapViewOfFile(self.view)
+        if self.map:
+            _k32.CloseHandle.argtypes = [c_void_p]
+            _k32.CloseHandle(self.map)
+        self.map = self.view = None
+
+    def num(self, at, kind=c_longlong):
+        return kind.from_address(self.view + at).value
+
+    def live(self):
+        """(rate, channels) while Windows is running the add-on, else None."""
+        if not self.open():
+            return None
+        beat, now = self.num(32), time.monotonic()
+        if beat != self.beat:
+            first, self.beat, self.beat_at = self.beat is None, beat, now
+            if first:
+                self.beat_at = 0.0                   # one look isn't proof: it must move
+        rate, ch = self.num(8, c_uint32), self.num(12, c_uint32)
+        ok = now - self.beat_at < 0.25 and self.num(0, c_uint32) == 0x4D525053 and 8000 <= rate <= 384000 and 1 <= ch <= 8
+        return (rate, ch) if ok else None
+
+    def waiting(self):
+        return max(0, self.num(16) - self.num(24))
+
+    def write(self, x):
+        """Queue float32 frames (n, channels)."""
+        at, n, size = self.num(16), len(x), x.shape[1] * 4
+        i = at % self.FRAMES
+        first = min(n, self.FRAMES - i)
+        x = np.ascontiguousarray(x, np.float32)
+        ctypes.memmove(self.view + self.HEAD + i * size, x.ctypes.data, first * size)
+        if n > first:
+            ctypes.memmove(self.view + self.HEAD, x.ctypes.data + first * size, (n - first) * size)
+        c_longlong.from_address(self.view + 16).value = at + n
+
+    def clear(self):
+        if self.view:
+            c_longlong.from_address(self.view + 16).value = self.num(24)
+
+
+def to_format(audio, rate, to_rate, to_ch):
+    """int16 frames -> float32 (-1..1) at another rate and number of channels."""
+    x = audio.astype(np.float32) / 32768
+    if x.shape[1] != to_ch:
+        x = np.repeat(x.mean(axis=1, keepdims=True), to_ch, axis=1)
+    if rate != to_rate and len(x) > 1:
+        at = np.arange(int(round(len(x) * to_rate / rate))) * (rate / to_rate)
+        x = np.stack([np.interp(at, np.arange(len(x)), x[:, c]) for c in range(to_ch)], axis=1).astype(np.float32)
+    return x
+
+
+class SoundStream:
+    """A shared-mode Windows sound stream in 16 bit at any rate (Windows converts it).
+    Use on one thread with COM set up. flow 0 = play, 1 = record."""
+
+    def __init__(self, flow, dev_id, rate, ch):
+        self.client, self.service, self.ch, self.flow = c_void_p(), c_void_p(), ch, flow
+        enum, dev = _mm_enum(), c_void_p()
+        try:
+            _vcall(enum, 5, (c_wchar_p, POINTER(c_void_p)), dev_id, byref(dev))
+            _vcall(dev, 3, (POINTER(GUID), c_ulong, c_void_p, POINTER(c_void_p)), byref(IID_IAudioClient), 0x17, None,
+                   byref(self.client))
+            wfx = WAVEFORMATEX(1, ch, rate, rate * ch * 2, ch * 2, 16, 0)
+            _vcall(self.client, 3, (c_int, c_ulong, c_longlong, c_longlong, POINTER(WAVEFORMATEX), c_void_p),
+                   0, 0x80000000 | 0x08000000, 1_000_000 if flow == 0 else 20_000_000, 0, byref(wfx), None)
+            n = c_uint32()
+            _vcall(self.client, 4, (POINTER(c_uint32),), byref(n))
+            self.size = n.value
+            _vcall(self.client, 14, (POINTER(GUID), POINTER(c_void_p)),
+                   byref(IID_IAudioRenderClient if flow == 0 else IID_IAudioCaptureClient), byref(self.service))
+        except Exception:
+            self.close()
+            raise
+        finally:
+            _release(dev)
+            _release(enum)
+
+    def start(self):
+        _vcall(self.client, 10)
+
+    def queued(self):
+        n = c_uint32()
+        _vcall(self.client, 6, (POINTER(c_uint32),), byref(n))
+        return n.value
+
+    def write(self, x):
+        p = c_void_p()
+        _vcall(self.service, 3, (c_uint32, POINTER(c_void_p)), len(x), byref(p))
+        x = np.ascontiguousarray(x, np.int16)
+        ctypes.memmove(p, x.ctypes.data, x.nbytes)
+        _vcall(self.service, 4, (c_uint32, c_ulong), len(x), 0)
+
+    def read(self):
+        out = []
+        while True:
+            n = c_uint32()
+            _vcall(self.service, 5, (POINTER(c_uint32),), byref(n))
+            if not n.value:
+                return np.concatenate(out) if out else np.zeros((0, self.ch), np.int16)
+            p, frames, fl = c_void_p(), c_uint32(), c_ulong()
+            _vcall(self.service, 3, (POINTER(c_void_p), POINTER(c_uint32), POINTER(c_ulong), c_void_p, c_void_p),
+                   byref(p), byref(frames), byref(fl), None, None)
+            size = frames.value * self.ch * 2
+            raw = bytes(size) if fl.value & 2 or not p.value else ctypes.string_at(p, size)
+            _vcall(self.service, 4, (c_uint32,), frames)
+            out.append(np.frombuffer(raw, np.int16).reshape(-1, self.ch))
+
+    def close(self):
+        try:
+            if self.client:
+                _vcall(self.client, 11)
+        except OSError:
+            pass
+        _release(self.service)
+        _release(self.client)
+        self.service = self.client = None
+
+
+class MicPlayer:
+    """Plays clips into the mic and to your own speakers. Has the same methods as Soundpad, so the
+    rest of the app doesn't care which one it uses. A new clip replaces the one that's playing."""
+
+    LEAD = 0.06                                      # seconds queued ahead in the mic
+
+    def __init__(self, st, soundpad, on_error=print):
+        self.st, self.soundpad, self.on_error = st, soundpad, on_error
+        self.turn, self.stopped = 0, -1
+        self.lock, self.cache = threading.Lock(), collections.OrderedDict()
+
+    # ---- keeps Soundpad's list right too if it happens to be open, so switching back just works
+    def alive(self):
+        return True
+
+    def index_of(self, path):
+        return path
+
+    def add(self, path):
+        try:
+            self.soundpad.send(f'DoAddSound("{path}")', retries=1)
+        except Exception:
+            pass
+
+    def remove(self, path):
+        try:
+            if self.soundpad.alive():
+                self.soundpad.remove(path)
+        except Exception:
+            pass
+        return True
+
+    # ---- playing
+    def load(self, path):
+        info = os.stat(path)
+        key = (os.path.normcase(path), info.st_mtime_ns, info.st_size)
+        with self.lock:
+            if key in self.cache:
+                self.cache.move_to_end(key)
+                return self.cache[key]
+        got = decode_audio_file(path)
+        with self.lock:
+            self.cache[key] = got
+            while len(self.cache) > 20:
+                self.cache.popitem(last=False)
+        return got
+
+    def play(self, path, speakers=True, mic=True):
+        audio, rate = self.load(path)
+        with self.lock:
+            self.turn += 1
+            turn = self.turn
+        for on, job in ((speakers, self.to_speakers), (mic, self.to_mic)):
+            if on:
+                threading.Thread(target=self.run, args=(job, turn, audio, rate), daemon=True).start()
+
+    def stop(self):
+        with self.lock:
+            self.turn += 1
+            self.stopped = self.turn
+
+    def run(self, job, *args):
+        _ole32.CoInitializeEx(None, 0)
+        try:
+            job(*args)
+        except Exception as e:
+            self.on_error(f"Playback: {e}")
+        finally:
+            _ole32.CoUninitialize()
+
+    def to_speakers(self, turn, audio, rate):
+        want = self.st.get("hear_on", "")
+        dev = next((i for i, name in endpoints(0) if name == want), None) if want else None
+        dev = dev or default_endpoint(0)[0]
+        if not dev:
+            return
+        out = SoundStream(0, dev, rate, audio.shape[1])
+        try:
+            at, started = 0, False
+            while self.turn == turn:
+                room = out.size - out.queued()
+                if at < len(audio) and room:
+                    part = audio[at:at + room]
+                    out.write(part * (self.st.get("hear_vol", 100) / 100))
+                    at += len(part)
+                    if not started:
+                        out.start()
+                        started = True
+                elif at >= len(audio) and room == out.size:
+                    break
+                time.sleep(0.01)
+        finally:
+            out.close()
+
+    def to_mic(self, turn, audio, rate):
+        ring, x, fmt, at, last = MicRing(), None, None, 0.0, time.monotonic()     # at: seconds played so far
+        secs = len(audio) / rate
+        try:
+            with self.lock:                              # drop what the previous clip still had waiting
+                if self.turn == turn and ring.open():
+                    ring.clear()
+            wait = last + 0.12                           # is anyone listening? it takes two looks to know
+            while not ring.live() and ring.view and time.monotonic() < wait:
+                time.sleep(0.01)
+            last = time.monotonic()
+            while at < secs:
+                now = time.monotonic()
+                live = ring.live()
+                with self.lock:
+                    if self.turn != turn:
+                        break
+                    if live:
+                        if live != fmt:
+                            fmt, x = live, to_format(audio, rate, *live)
+                        n = int(self.LEAD * fmt[0]) - ring.waiting()
+                        if n > 0:
+                            i = round(at * fmt[0])       # (int() would repeat a sample now and then)
+                            part = x[i:i + n]
+                            if not len(part):
+                                break
+                            ring.write(part * (self.st.get("send_vol", 100) / 100))
+                            at = (i + len(part)) / fmt[0]
+                    else:                                # nobody uses the mic: the clip still moves on
+                        at += now - last
+                last = now
+                time.sleep(0.01)
+            end = time.monotonic() + 0.5                 # let the last bit play before letting go
+            while self.turn == turn and ring.live() and ring.waiting() and time.monotonic() < end:
+                time.sleep(0.01)
+        finally:
+            with self.lock:                              # done or stopped (a newer clip clears it itself)
+                if self.turn in (turn, self.stopped):
+                    ring.clear()
+            ring.close()
+
+
+def mic_check(mic_id, tries=3):
+    """Plays a short quiet beep into the mic and listens for it there. Returns "yes" or what's wrong.
+    The recording is only measured, never kept."""
+    def work():
+        why = ""
+        for n in range(tries):                           # right after the sound restarts it may need a moment
+            if n:
+                time.sleep(1.5)
+            ring = mic = None
+            try:
+                mic, ring = SoundStream(1, mic_id, 48000, 1), MicRing()
+                mic.start()
+                end, live = time.monotonic() + 2, None
+                while not live and time.monotonic() < end:
+                    time.sleep(0.03)
+                    live = ring.live()
+                if not live:
+                    why = "Windows didn't start the add-on"
+                    continue
+                t = np.arange(int(live[0] * 0.6)) / live[0]
+                beep = 0.05 * np.sin(2 * np.pi * 1000 * t) * np.minimum(1, np.minimum(t, t[::-1]) * 100)
+                mic.read()
+                ring.write(np.repeat(beep[:, None], live[1], axis=1))
+                time.sleep(1.0)
+                x = mic.read()[:, 0] / 32768
+                tone = np.exp(-2j * np.pi * 1000 * np.arange(2400) / 48000) * np.hanning(2400)
+                hits = sum(0.02 < 4 * abs(np.dot(x[i:i + 2400], tone)) / 2400 < 0.08 for i in range(0, len(x) - 2400, 2400))
+                if hits >= 6:
+                    return "yes"
+                why = "the mic stayed quiet"
+            except OSError as e:
+                why = f"the mic couldn't be opened: {e}"
+            finally:
+                if ring:
+                    ring.close()
+                if mic:
+                    mic.close()
+        return why
+    return _in_com_thread(work, 25) or "it took too long"
 
 
 # ------------------------------------------------- decoding mp3 / m4a / ... files
@@ -6105,6 +6878,10 @@ def signal_running_copy():
 # ---- embedded app icon (generated from logo; used for window + taskbar) ----
 ICON_PNG_32 = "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"
 ICON_PNG_64 = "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"
+
+
+# ---- the mic add-on: micfx/sprmicfx.dll (zlib + base64), source in micfx/sprmicfx.cpp ----
+MICFX_DLL = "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"
 
 
 if __name__ == "__main__":
